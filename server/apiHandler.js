@@ -1,15 +1,33 @@
+import { javaMilestone } from "./javaCertificate.js";
+import { profileExperience } from "./experience.js";
+import { handleDeveloper } from "./developer.js";
+import { assessmentFields, assessmentStates, handleAssessment, visibleAssessments, pathAssessmentStates } from "./assessments.js";
+import { submissionHistory, submissionDetail } from "./submissionHistory.js";
+import { loadExercises, roadmapDetails, summarizeExercises, summarizeLanguage } from "./practiceProgress.js";
+import {
+  readBytes, readRequestJson, validateProfile, validateQuestion, validateCode,
+  validateProblemFields, objectIds, problemListParams,
+} from "./requestInput.js";
+import { handleWorkspace } from "./workspace.js";
+import { dayKey, profileActivity, profileAnalytics, solveActivity, studentDashboard } from "./dashboard.js";
+import { setSecurityHeaders } from "./securityHeaders.js";
 /* eslint-env node */
 import mongoose from "mongoose";
-import crypto from "node:crypto";
+import { allowBrowserRequest } from "./sessionCookies.js";
+import { limitApiRequest, mentorAccess, reserveLogin, RateLimitError, RateStoreUnavailable } from "./rateLimit.js";
+import { startAttempt, recordAnswer, finishAttempt, checkContestSubmission,
+  verifiedStats, leaderboard } from "./learning.js";
+import { handlePasswordReset } from "./passwordReset.js";
 import { Resend } from "resend";
+import { hashPassword, passwordUpdate, verifyUserPassword } from "./passwords.js";
 import { generateProblemHelp } from "./aiHelp.js";
 import {
   isSupportedCompilerLanguage,
   runCompiledCode,
-  verifyCompilerSetup,
 } from "./compiler.js";
 import {
   ContestSettings,
+  AssessmentAttempt,
   AuthSession,
   Language,
   Module,
@@ -19,19 +37,20 @@ import {
   ProblemSheet,
   Question,
   Submission,
+  PracticeSubmission,
+  Workspace,
   User,
   connectDb,
 } from "./db.js";
 import {
-  createAuthSession,
+  startSession,
+  endSession,
   getRequestIdentity,
   getRequestEntitlementModules,
+  getActiveEntitlements,
   requirePremiumModule,
 } from "./premiumAccess.js";
-import {
-  handlePremiumRequest,
-  revokeAuthSession,
-} from "./premiumHandler.js";
+import { handlePremiumRequest } from "./premiumHandler.js";
 import {
   applyResendWebhookEvent,
   verifyResendWebhook,
@@ -41,106 +60,13 @@ import {
 const sendJson = (response, statusCode, payload) => {
   response.writeHead(statusCode, {
     "Content-Type": "application/json",
-    "Access-Control-Allow-Origin": process.env.CORS_ORIGIN || "*",
-    "Access-Control-Allow-Methods": "GET,POST,PUT,PATCH,DELETE,OPTIONS",
-    "Access-Control-Allow-Headers": "Content-Type,Authorization",
+    "Cache-Control": "private, no-store",
   });
   response.end(JSON.stringify(payload));
 };
 
-const readRequestJson = async (request) =>
-  new Promise((resolve, reject) => {
-    let rawBody = "";
-
-    request.on("data", (chunk) => {
-      rawBody += chunk;
-    });
-
-const readRequestText = async (request, maxBytes = 1024 * 1024) =>
-    new Promise((resolve, reject) => {
-      const chunks = [];
-      let size = 0;
-      let tooLarge = false;
-
-      request.on("data", (chunk) => {
-        size += chunk.length;
-        if (size > maxBytes) {
-          tooLarge = true;
-          chunks.length = 0;
-          return;
-        }
-        if (!tooLarge) {
-          chunks.push(chunk);
-        }
-      });
-
-      request.on("end", () => {
-        if (tooLarge) {
-          reject(new Error("Webhook payload exceeds the 1 MB limit."));
-          return;
-        }
-        resolve(Buffer.concat(chunks).toString("utf8"));
-      });
-
-      request.on("error", reject);
-    });
-
-    request.on("end", () => {
-      if (!rawBody.trim()) {
-        resolve({});
-        return;
-      }
-
-      try {
-        resolve(JSON.parse(rawBody));
-      } catch (error) {
-        void error;
-        reject(new Error("Invalid JSON body"));
-      }
-    });
-
-    request.on("error", reject);
-  });
-
-const RESET_OTP_EXPIRY_MS = 10 * 60 * 1000;
-const passwordResetOtps = new Map();
 let mailReady = false;
-let mailLastError = "";
 let resendClient = null;
-
-const makeOtp = () => String(Math.floor(100000 + Math.random() * 900000));
-
-const getErrorMessage = (error, fallback) =>
-  error && typeof error.message === "string" && error.message.trim()
-    ? error.message
-    : fallback;
-
-const createResetRecord = (email) => {
-  const otp = makeOtp();
-  const otpHash = crypto.createHash("sha256").update(otp).digest("hex");
-
-  passwordResetOtps.set(email, {
-    otpHash,
-    expiresAt: Date.now() + RESET_OTP_EXPIRY_MS,
-  });
-
-  return otp;
-};
-
-const readResetRecord = (email) => {
-  const record = passwordResetOtps.get(email);
-
-  if (!record) {
-    return null;
-  }
-
-  if (Date.now() > record.expiresAt) {
-    passwordResetOtps.delete(email);
-    return null;
-  }
-
-  return record;
-};
 
 const getResendClient = () => {
   const apiKey = (process.env.RESEND_API_KEY || "").trim();
@@ -193,11 +119,9 @@ export const verifyResendConnection = async () => {
     }
 
     mailReady = true;
-    mailLastError = "";
     return true;
   } catch (error) {
     mailReady = false;
-    mailLastError = getErrorMessage(error, "Resend verification failed.");
     throw error;
   }
 };
@@ -227,12 +151,13 @@ const handleCompile = async (request, response, pathname) => {
     return true;
   }
 
-  const body = await readRequestJson(request);
+  const body = await readRequestJson(request, 256 * 1024);
+  validateCode(body);
   const language = String(body.language || "")
     .trim()
     .toLowerCase();
-  const code = String(body.code || "");
-  const stdin = String(body.stdin || "");
+  const code = body.code || "";
+  const stdin = body.stdin || "";
 
   if (!isSupportedCompilerLanguage(language)) {
     sendJson(response, 400, {
@@ -280,7 +205,7 @@ const normalizeUser = (doc) => ({
   username: doc.username || "",
   photo: doc.photo || "",
   blocked: Boolean(doc.blocked),
-  stats: doc.stats || {},
+  stats: { solutionCreditsUsed: doc.stats?.solutionCreditsUsed || 0 },
   resume: doc.resume || {},
   dailyChallengeEmailOptIn: doc.dailyChallengeEmailOptIn === true,
   activityDates: Array.isArray(doc.activityDates) ? doc.activityDates : [],
@@ -290,115 +215,18 @@ const normalizeUser = (doc) => ({
   updatedAt: doc.updatedAt,
 });
 
-const getLocalDateKey = (value) => {
-  const date = new Date(value);
-
-  if (Number.isNaN(date.getTime())) {
-    return "";
-  }
-
-  const year = date.getFullYear();
-  const month = String(date.getMonth() + 1).padStart(2, "0");
-  const day = String(date.getDate()).padStart(2, "0");
-
-  return `${year}-${month}-${day}`;
-};
-
-const getStreakSummary = (activityDates = []) => {
-  const uniqueDates = Array.from(
-    new Set(
-      activityDates
-        .map((value) => getLocalDateKey(value))
-        .filter(Boolean),
-    ),
-  ).sort();
-
-  if (!uniqueDates.length) {
-    return { current: 0, longest: 0, todayActive: false, activeDays: 0 };
-  }
-
-  const today = new Date();
-  const todayKey = getLocalDateKey(today);
-  const dateSet = new Set(uniqueDates);
-  let current = 0;
-  let cursor = new Date(today);
-
-  while (dateSet.has(getLocalDateKey(cursor))) {
-    current += 1;
-    cursor.setDate(cursor.getDate() - 1);
-  }
-
-  let longest = 1;
-  let running = 1;
-
-  for (let index = 1; index < uniqueDates.length; index += 1) {
-    const previousDate = new Date(`${uniqueDates[index - 1]}T00:00:00`);
-    const currentDate = new Date(`${uniqueDates[index]}T00:00:00`);
-    const deltaDays = Math.round(
-      (previousDate.getTime() - currentDate.getTime()) / 86400000,
-    );
-
-    if (deltaDays === 1) {
-      running += 1;
-      longest = Math.max(longest, running);
-    } else {
-      running = 1;
-    }
-  }
-
-  return {
-    current,
-    longest,
-    todayActive: Boolean(todayKey && dateSet.has(todayKey)),
-    activeDays: uniqueDates.length,
-  };
-};
-
-const getProfileSummary = async (email) => {
-  const normalizedEmail = String(email || "").trim().toLowerCase();
-  const user = await User.findOne({ email: normalizedEmail }).lean();
-
-  if (!user) {
-    return null;
-  }
-
-  const uniqueAcceptedSubmissions = [];
-  const seenProblemKeys = new Set();
+const getProfileSummary = async (user) => {
   const acceptedSubmissions = await Submission.find({
-    userEmail: normalizedEmail,
+    userId: user._id,
     status: "Accepted",
   })
-    .sort({ createdAt: -1 })
+    .select("problemId problemSlug status language createdAt updatedAt")
+    .sort({ createdAt: -1, _id: -1 })
     .lean();
-
-  for (const submission of acceptedSubmissions) {
-    const key = submission.problemId?.toString() || submission.problemSlug || "";
-
-    if (!key || seenProblemKeys.has(key)) {
-      continue;
-    }
-
-    seenProblemKeys.add(key);
-    uniqueAcceptedSubmissions.push(submission);
-  }
-
-  const activityMap = new Map();
-  uniqueAcceptedSubmissions.forEach((submission) => {
-    const key = getLocalDateKey(submission.createdAt || submission.updatedAt);
-
-    if (!key) {
-      return;
-    }
-
-    activityMap.set(key, (activityMap.get(key) || 0) + 1);
-  });
-
-  const activityDates = Array.from(activityMap.keys()).sort();
-  const streakSummary = getStreakSummary(activityDates);
+  const { unique: uniqueAcceptedSubmissions, activityDates, streak: streakSummary } =
+    solveActivity(acceptedSubmissions);
   const solvedCount = uniqueAcceptedSubmissions.length;
-  const totalCorrect = Number(user?.stats?.totalCorrect || solvedCount || 0);
-  const completedQuizzes = Number(user?.stats?.completedQuizzes || 0);
-  const accuracy = solvedCount > 0 ? Math.min(100, Math.round((totalCorrect / solvedCount) * 100)) : 0;
+  const learning = await verifiedStats(user._id);
   const earnedCredits = Math.floor(solvedCount / 3);
   const usedCredits = Math.max(0, Number(user.stats?.solutionCreditsUsed) || 0);
   const availableCredits = Math.max(0, earnedCredits - usedCredits);
@@ -408,11 +236,18 @@ const getProfileSummary = async (email) => {
     .map((submission) => (submission.problemId ? submission.problemId.toString() : ""))
     .filter(Boolean);
   const problemMap = new Map(
-    (await Problem.find({ _id: { $in: problemIds } }).lean()).map((problem) => [
+    (await Problem.find({ _id: { $in: problemIds } }, "title difficulty tags").lean()).map((problem) => [
       problem._id.toString(),
       problem,
     ]),
   );
+
+  const difficultyCounts = { easy: 0, medium: 0, hard: 0, unrated: 0 };
+  for (const submission of uniqueAcceptedSubmissions) {
+    const problem = problemMap.get(submission.problemId?.toString());
+    const level = String(problem?.difficulty || "").trim().toLowerCase();
+    difficultyCounts[Object.hasOwn(difficultyCounts, level) ? level : "unrated"]++;
+  }
 
   const recentSolved = uniqueAcceptedSubmissions.slice(0, 8).map((submission) => {
     const problem = problemMap.get(submission.problemId?.toString() || "");
@@ -424,7 +259,7 @@ const getProfileSummary = async (email) => {
       topic: Array.isArray(problem?.tags) && problem.tags.length ? problem.tags.join(", ") : "General",
       language: submission.language || "",
       accepted: submission.status === "Accepted",
-      date: getLocalDateKey(solvedDate) || "",
+      date: dayKey(solvedDate) || "",
       solvedAt: solvedDate.toISOString(),
     };
   });
@@ -432,11 +267,9 @@ const getProfileSummary = async (email) => {
   return {
     user: normalizeUser(user),
     stats: {
-      ...(user.stats || {}),
+      ...learning,
       totalSolved: solvedCount,
-      totalCorrect,
-      completedQuizzes,
-      accuracy,
+      difficultyCounts,
       earnedSolutionCredits: earnedCredits,
       usedSolutionCredits: usedCredits,
       availableSolutionCredits: availableCredits,
@@ -462,7 +295,7 @@ const getProfileSummary = async (email) => {
 
 const hydrateUserProfile = async (doc) => {
   const baseUser = normalizeUser(doc);
-  const summary = await getProfileSummary(baseUser.email);
+  const summary = await getProfileSummary(doc);
 
   if (!summary) {
     return baseUser;
@@ -498,7 +331,7 @@ const normalizeQuestion = (doc) => ({
 
 const normalizeProblem = (
   doc,
-  { includeHidden = false, includeSolution = includeHidden } = {},
+  { includeHidden = false, includeSolution = includeHidden, includeHints = includeHidden } = {},
 ) => {
   const problem = typeof doc.toObject === "function" ? doc.toObject() : doc;
   const hiddenTestCases = Array.isArray(problem.hiddenTestCases)
@@ -522,6 +355,8 @@ const normalizeProblem = (
       : [],
     hiddenTestCaseCount: hiddenTestCases.length,
     ...(includeHidden ? { hiddenTestCases } : {}),
+    ...(includeHints && (includeHidden || problem.status !== "draft")
+      ? { hints: Array.isArray(problem.hints) ? problem.hints : [] } : {}),
     starterCode: problem.starterCode || {},
     starterCodeTemplate: problem.starterCodeTemplate || "",
     ...(includeSolution
@@ -573,7 +408,8 @@ const isAdminOnlyMutation = (method, pathname) => {
   }
 
   if (
-    /^\/api\/problems\/[^/]+\/(verify-solution|submit-solution|submissions)$/.test(
+    /^\/api\/(problems|practice-question-data)\/[^/]+\/unlock-solution$/.test(pathname) ||
+    /^\/api\/(?:problems|practice-question-data)\/[^/]+\/(verify-solution|submit-solution|submissions)$/.test(
       pathname,
     )
   ) {
@@ -601,11 +437,11 @@ const isAdminOnlyRead = (method, pathname, url) =>
       ["/api/problems", "/api/practice-question-data"].some(
         (prefix) =>
           pathname === prefix ||
-          new RegExp(`^${prefix}/[a-fA-F0-9]{24}$`).test(pathname),
+          pathname.startsWith(prefix + "/"),
       )) ||
-    /^\/api\/languages\/[a-fA-F0-9]{24}\/modules$/.test(pathname) ||
-    /^\/api\/modules\/[a-fA-F0-9]{24}(\/questions)?$/.test(pathname) ||
-    /^\/api\/practice-questions\/[a-fA-F0-9]{24}$/.test(pathname));
+    /^\/api\/languages\/[^/]+\/modules$/.test(pathname) ||
+    /^\/api\/modules\/[^/]+(\/questions)?$/.test(pathname) ||
+    /^\/api\/practice-questions\/[^/]+$/.test(pathname));
 
 const normalizeContestSettings = (doc) => ({
   contestName:
@@ -640,19 +476,20 @@ const normalizeContestSettings = (doc) => ({
 });
 
 const handleVerifySolution = async (request, response, pathname) => {
-  const match = pathname.match(/^\/api\/problems\/([^/]+)\/verify-solution$/);
+  const match = pathname.match(/^\/api\/(?:problems|practice-question-data)\/([^/]+)\/verify-solution$/);
 
   if (!match || request.method !== "POST") {
     return false;
   }
 
   const problemIdOrSlug = decodeURIComponent(match[1]);
-  const body = await readRequestJson(request);
+  const body = await readRequestJson(request, 256 * 1024);
+  validateCode(body);
   const progressive = body.progressive === true;
   const language = getCompilerLanguageKey(
     body.language || body.programmingLanguage || "",
   );
-  const code = String(body.code || "");
+  const code = body.code || "";
 
   if (!isSupportedCompilerLanguage(language)) {
     sendJson(response, 400, {
@@ -666,9 +503,11 @@ const handleVerifySolution = async (request, response, pathname) => {
     return true;
   }
 
-  const problem = await findProblemByIdOrSlug(problemIdOrSlug);
+  const practice = pathname.startsWith("/api/practice-question-data/");
+  const problem = practice ? await findPracticeQuestionDataByIdOrSlug(problemIdOrSlug)
+    : await findProblemByIdOrSlug(problemIdOrSlug);
 
-  if (!problem) {
+  if (!problem || problem.status === "draft") {
     sendJson(response, 404, { message: "Problem not found." });
     return true;
   }
@@ -702,11 +541,8 @@ const handleVerifySolution = async (request, response, pathname) => {
   if (progressive) {
     response.writeHead(200, {
       "Content-Type": "application/x-ndjson; charset=utf-8",
-      "Cache-Control": "no-cache, no-transform",
+      "Cache-Control": "private, no-store, no-transform",
       "X-Accel-Buffering": "no",
-      "Access-Control-Allow-Origin": process.env.CORS_ORIGIN || "*",
-      "Access-Control-Allow-Methods": "GET,POST,PUT,PATCH,DELETE,OPTIONS",
-      "Access-Control-Allow-Headers": "Content-Type,Authorization",
     });
     response.flushHeaders?.();
 
@@ -722,19 +558,17 @@ const handleVerifySolution = async (request, response, pathname) => {
         totalCount: hiddenTestCases.length,
       });
 
-      let passed = false;
+      let passed;
       try {
-        const testCase = hiddenTestCases[index];
-        const result = await runCompiledCode({
-          language,
-          code,
-          stdin: String(testCase.input || ""),
+        passed = await passesTest(language, code, hiddenTestCases[index]);
+      } catch (error) {
+        writeProgress({
+          type: "complete", allPassed: false, passedCount,
+          totalCount: hiddenTestCases.length,
+          error: error.statusCode ? error.message : "Verification unavailable.",
         });
-        const actualOutput = normalizeVerificationOutput(result.output);
-        const expectedOutput = normalizeVerificationOutput(testCase.output);
-        passed = actualOutput === expectedOutput;
-      } catch {
-        passed = false;
+        response.end();
+        return true;
       }
 
       if (passed) {
@@ -770,25 +604,11 @@ const handleVerifySolution = async (request, response, pathname) => {
   let failed = false;
 
   for (const testCase of hiddenTestCases) {
-    try {
-      const result = await runCompiledCode({
-        language,
-        code,
-        stdin: String(testCase.input || ""),
-      });
-      const actualOutput = normalizeVerificationOutput(result.output);
-      const expectedOutput = normalizeVerificationOutput(testCase.output);
-
-      if (actualOutput === expectedOutput) {
-        passedCount += 1;
-      } else {
-        failed = true;
-        break;
-      }
-    } catch {
+    if (!(await passesTest(language, code, testCase))) {
       failed = true;
       break;
     }
+    passedCount++;
   }
 
   sendJson(response, 200, {
@@ -826,9 +646,9 @@ const cleanTestCases = (items) =>
   Array.isArray(items)
     ? items
         .map((item) => ({
-          input: String(item?.input || ""),
-          output: String(item?.output || ""),
-          explanation: String(item?.explanation || ""),
+          input: String(item?.input ?? ""),
+          output: String(item?.output ?? ""),
+          explanation: String(item?.explanation ?? ""),
         }))
         .filter(
           (item) =>
@@ -848,11 +668,24 @@ const normalizeVerificationOutput = (value) =>
     .replace(/\r\n/g, "\n")
     .trim();
 
+async function judgeTest(language, code, testCase) {
+  const result = await runCompiledCode({ language, code, stdin: String(testCase.input ?? "") });
+  if (result.errorType || result.code !== 0 || result.signal) {
+    return { "compile-time": "Compilation error", "run-time": "Runtime error",
+      timeout: "Time limit exceeded", "output-limit": "Output limit exceeded" }[result.errorType] || "Execution error";
+  }
+  return normalizeVerificationOutput(result.stdout) === normalizeVerificationOutput(testCase.output)
+    ? "Accepted" : "Wrong answer";
+}
+
+async function passesTest(language, code, testCase) {
+  return (await judgeTest(language, code, testCase)) === "Accepted";
+}
+
 const normalizeSubmission = (doc) => ({
   id: doc._id.toString(),
   problemId: doc.problemId?.toString() || "",
   problemSlug: doc.problemSlug || "",
-  userEmail: doc.userEmail || "",
   username: doc.username || "",
   language: doc.language || "",
   status: doc.status || "",
@@ -862,83 +695,67 @@ const normalizeSubmission = (doc) => ({
   updatedAt: doc.updatedAt,
 });
 
-const normalizeUserSubmission = (doc) => {
-  const submission = normalizeSubmission(doc);
-
-  return {
-    id: submission.id,
-    problemId: submission.problemId,
-    problemSlug: submission.problemSlug,
-    language: submission.language,
-    status: submission.status,
-    passedCount: submission.passedCount,
-    totalCount: submission.totalCount,
-    runtime: doc.runtime || "",
-    memory: doc.memory || "",
-    score: doc.score ?? "",
-    createdAt: submission.createdAt,
-    updatedAt: submission.updatedAt,
-  };
+const requireStudent = async (request, response) => {
+  const identity = await getRequestIdentity(request);
+  if (identity?.role === "user") return identity.user;
+  sendJson(response, identity ? 403 : 401, {
+    message: "Sign in with a student account to continue.",
+  });
+  return null;
 };
 
 const handleProblemSubmissions = async (request, response, pathname, url) => {
-  const match = pathname.match(/^\/api\/problems\/([^/]+)\/submissions$/);
+  const match = pathname.match(/^\/api\/(?:problems|practice-question-data)\/([^/]+)\/submissions(?:\/([a-f0-9]{24}))?$/);
 
   if (!match || request.method !== "GET") {
     return false;
   }
 
   const problemIdOrSlug = decodeURIComponent(match[1]);
-  const userEmail = (url.searchParams.get("userEmail") || "")
-    .trim()
-    .toLowerCase();
+  const user = await requireStudent(request, response);
+  if (!user) return true;
 
-  if (!userEmail) {
-    sendJson(response, 400, { message: "User email is required." });
-    return true;
-  }
+  const practice = pathname.startsWith("/api/practice-question-data/");
+  const problem = practice ? await findPracticeQuestionDataByIdOrSlug(problemIdOrSlug)
+    : await findProblemByIdOrSlug(problemIdOrSlug);
 
-  const problem = await findProblemByIdOrSlug(problemIdOrSlug);
-
-  if (!problem) {
+  if (!problem || problem.status === "draft") {
     sendJson(response, 404, { message: "Problem not found." });
     return true;
   }
 
-  const rows = await Submission.find({
-    problemId: problem._id,
-    userEmail,
-  })
-    .sort({ createdAt: -1 })
-    .limit(50)
-    .lean();
+  if (problem.premiumModule &&
+      !(await requireProblemAccess(request, response, sendJson, problem.premiumModule))) {
+    return true;
+  }
 
-  sendJson(response, 200, {
-    items: rows.map(normalizeUserSubmission),
-  });
+  const source = practice ? "practice" : "problem";
+  if (match[2]) {
+    const detail = await submissionDetail(user._id, problem._id, source, match[2]);
+    sendJson(response, detail ? 200 : 404, detail || { message: "Submission not found." });
+  } else {
+    sendJson(response, 200, await submissionHistory(user._id, url.searchParams, problem._id, source));
+  }
   return true;
 };
 
 const handleSubmitSolution = async (request, response, pathname) => {
-  const match = pathname.match(/^\/api\/problems\/([^/]+)\/submit-solution$/);
+  const match = pathname.match(/^\/api\/(?:problems|practice-question-data)\/([^/]+)\/submit-solution$/);
 
   if (!match || request.method !== "POST") {
     return false;
   }
 
+  const user = await requireStudent(request, response);
+  if (!user) return true;
+
   const problemIdOrSlug = decodeURIComponent(match[1]);
-  const body = await readRequestJson(request);
+  const body = await readRequestJson(request, 256 * 1024);
+  validateCode(body);
   const language = getCompilerLanguageKey(
     body.language || body.programmingLanguage || "",
   );
-  const code = String(body.code || "");
-  const userEmail =
-    typeof body.userEmail === "string"
-      ? body.userEmail.trim().toLowerCase()
-      : "";
-  const username =
-    typeof body.username === "string" ? body.username.trim() : "";
-
+  const code = body.code || "";
   if (!isSupportedCompilerLanguage(language)) {
     sendJson(response, 400, {
       message: "Supported server languages: python, java, cpp.",
@@ -951,9 +768,11 @@ const handleSubmitSolution = async (request, response, pathname) => {
     return true;
   }
 
-  const problem = await findProblemByIdOrSlug(problemIdOrSlug);
+  const practice = pathname.startsWith("/api/practice-question-data/");
+  const problem = practice ? await findPracticeQuestionDataByIdOrSlug(problemIdOrSlug)
+    : await findProblemByIdOrSlug(problemIdOrSlug);
 
-  if (!problem) {
+  if (!problem || problem.status === "draft") {
     sendJson(response, 404, { message: "Problem not found." });
     return true;
   }
@@ -970,6 +789,11 @@ const handleSubmitSolution = async (request, response, pathname) => {
     return true;
   }
 
+  if (practice && body.contestAttemptId != null) {
+    sendJson(response, 400, { message: "Practice exercises cannot be submitted to contests." });
+    return true;
+  }
+
   const hiddenTestCases = Array.isArray(problem.hiddenTestCases)
     ? problem.hiddenTestCases
     : [];
@@ -982,51 +806,41 @@ const handleSubmitSolution = async (request, response, pathname) => {
   }
 
   let passedCount = 0;
-  let failed = false;
-
+  let verdict = "Accepted";
   for (const testCase of hiddenTestCases) {
-    try {
-      const result = await runCompiledCode({
-        language,
-        code,
-        stdin: String(testCase.input || ""),
-      });
-      const actualOutput = normalizeVerificationOutput(result.output);
-      const expectedOutput = normalizeVerificationOutput(testCase.output);
-
-      if (actualOutput === expectedOutput) {
-        passedCount += 1;
-      } else {
-        failed = true;
-        break;
-      }
-    } catch {
-      failed = true;
-      break;
-    }
+    verdict = await judgeTest(language, code, testCase);
+    if (verdict !== "Accepted") break;
+    passedCount++;
   }
-
-  if (!passedCount || failed || passedCount !== hiddenTestCases.length) {
-    sendJson(response, 400, {
-      message: "Solution did not pass all verification tests.",
-      passedCount,
-      totalCount: hiddenTestCases.length,
-    });
-    return true;
-  }
-
-  const submission = await Submission.create({
+  const accepted = verdict === "Accepted";
+  const contestAttemptId = body.contestAttemptId == null ? undefined :
+    await checkContestSubmission(user._id, body.contestAttemptId, problem._id);
+  const submission = await (practice ? PracticeSubmission : Submission).create({
+    contestAttemptId,
     problemId: problem._id,
     problemSlug: problem.slug,
-    userEmail,
-    username,
+    userId: user._id,
+    username: user.username || user.name,
     language,
     code,
-    status: "Accepted",
+    status: accepted ? "Accepted" : "Failed",
+    verdict,
     passedCount,
     totalCount: hiddenTestCases.length,
   });
 
+  if (!accepted) {
+    sendJson(response, 400, {
+      message: verdict + ". Submission saved to history.",
+      passedCount, totalCount: hiddenTestCases.length,
+      submission: normalizeSubmission(submission),
+    });
+    return true;
+  }
+  if (language === "java" && !contestAttemptId) {
+    // The accepted submission is already durable. The certificate list retries issuance.
+    await javaMilestone(user).catch(() => console.error("Java milestone update failed."));
+  }
   sendJson(response, 201, {
     message: "Solution submitted and accepted.",
     submission: normalizeSubmission(submission),
@@ -1055,6 +869,7 @@ const getCompilerLanguageKey = (value) => {
 };
 
 const buildProblemPayload = (body, { partial = false } = {}) => {
+  validateProblemFields(body);
   const payload = {};
 
   if (!partial || "title" in body) {
@@ -1070,10 +885,12 @@ const buildProblemPayload = (body, { partial = false } = {}) => {
   }
 
   if (!partial || "premiumModule" in body) {
-    const premiumModule = String(body.premiumModule || "").trim().toUpperCase();
-    payload.premiumModule = ["DSA", "PRACTICE"].includes(premiumModule)
-      ? premiumModule
-      : "";
+    const premiumModule = body.premiumModule ?? "";
+    if (typeof premiumModule !== "string" ||
+        !["", "DSA", "PRACTICE"].includes(premiumModule.trim().toUpperCase())) {
+      throw Object.assign(new Error("Invalid premium module."), { statusCode: 400 });
+    }
+    payload.premiumModule = premiumModule.trim().toUpperCase();
   }
 
   if (!partial || "programmingLanguage" in body || "language" in body) {
@@ -1103,11 +920,11 @@ const buildProblemPayload = (body, { partial = false } = {}) => {
   });
 
   if (!partial || "status" in body) {
-    const status = String(body.status || "published").trim();
-    payload.status = ["draft", "published"].includes(status)
-      ? status
-      : "published";
+    payload.status = body.status?.trim() || "published";
   }
+
+  // Keep empty positions so an author can override just one stage.
+  if ("hints" in body) payload.hints = body.hints.map(hint => hint.trim());
 
   if (!partial || "sampleTestCases" in body) {
     payload.sampleTestCases = cleanTestCases(body.sampleTestCases);
@@ -1163,46 +980,11 @@ const validateProblemPayload = (payload, { partial = false } = {}) => {
 };
 
 const handleUsers = async (request, response, pathname) => {
-  if (request.method === "GET" && pathname === "/api/users/profile-summary") {
-    const email = String(
-      new URL(request.url, "http://localhost").searchParams.get("email") || "",
-    )
-      .trim()
-      .toLowerCase();
-
-    if (!email) {
-      sendJson(response, 400, { message: "User email is required." });
-      return true;
-    }
-
-    const summary = await getProfileSummary(email);
-
-    if (!summary) {
-      sendJson(response, 404, { message: "User not found." });
-      return true;
-    }
-
-    sendJson(response, 200, summary);
-    return true;
-  }
-
-  if (request.method === "GET" && pathname === "/api/profile") {
-    const url = new URL(request.url, "http://localhost");
-    const email = String(url.searchParams.get("email") || "").trim().toLowerCase();
-
-    if (!email) {
-      sendJson(response, 400, { message: "User email is required." });
-      return true;
-    }
-
-    const summary = await getProfileSummary(email);
-
-    if (!summary) {
-      sendJson(response, 404, { message: "User not found." });
-      return true;
-    }
-
-    sendJson(response, 200, summary);
+  if (request.method === "GET" &&
+      ["/api/users/profile-summary", "/api/profile"].includes(pathname)) {
+    const user = await requireStudent(request, response);
+    if (!user) return true;
+    sendJson(response, 200, await getProfileSummary(user));
     return true;
   }
 
@@ -1216,7 +998,8 @@ const handleUsers = async (request, response, pathname) => {
   }
 
   if (request.method === "POST" && pathname === "/api/users") {
-    const body = await readRequestJson(request);
+    const body = await readRequestJson(request, 256 * 1024);
+    validateProfile(body);
     const {
       name = "",
       email = "",
@@ -1225,11 +1008,10 @@ const handleUsers = async (request, response, pathname) => {
       photo = "",
       blocked = false,
       dailyChallengeEmailOptIn = false,
-      stats = {},
       resume = {},
     } = body;
 
-    if (!name.trim() || !email.trim() || !password) {
+    if (!name.trim() || !email.trim() || typeof password !== "string" || !password) {
       sendJson(response, 400, {
         message: "name, email and password are required.",
       });
@@ -1240,14 +1022,14 @@ const handleUsers = async (request, response, pathname) => {
       name: name.trim(),
       email: email.trim().toLowerCase(),
       username: username.trim(),
-      password,
+      passwordHash: await hashPassword(password),
       photo,
       blocked: Boolean(blocked),
       dailyChallengeEmailOptIn: dailyChallengeEmailOptIn === true,
-      stats: stats || {},
+      stats: {},
       resume: resume || {},
     });
-    const authSession = await createAuthSession({
+    const authSession = await startSession(request, response, {
       userId: user._id,
       role: "user",
     });
@@ -1256,7 +1038,7 @@ const handleUsers = async (request, response, pathname) => {
 
     sendJson(response, 201, {
       message: "User created.",
-      accessToken: authSession.token,
+      authenticated: true,
       expiresAt: authSession.expiresAt,
       user: {
         id: hydratedUser.id,
@@ -1281,17 +1063,16 @@ const handleUsers = async (request, response, pathname) => {
   const userId = getIdFromPath(pathname, "users");
 
   if (request.method === "PATCH" && userId) {
-    const body = await readRequestJson(request);
+    const body = await readRequestJson(request, 4 * 1024 * 1024);
+    validateProfile(body);
     const identity = await getRequestIdentity(request);
     const allowedFields = identity?.role === "admin"
       ? [
       "name",
       "username",
-      "password",
       "photo",
       "blocked",
       "dailyChallengeEmailOptIn",
-      "stats",
       "resume",
       ]
       : [
@@ -1300,7 +1081,6 @@ const handleUsers = async (request, response, pathname) => {
           "username",
           "photo",
           "dailyChallengeEmailOptIn",
-          "stats",
           "resume",
         ];
     const updates = {};
@@ -1337,13 +1117,20 @@ const handleUsers = async (request, response, pathname) => {
       updates[field] = value == null ? null : value;
     });
 
-    if (!Object.keys(updates).length) {
+    const changePassword = identity?.role === "admin" && "password" in body;
+    if (changePassword && (typeof body.password !== "string" || !body.password)) {
+      sendJson(response, 400, { message: "A non-empty password is required." });
+      return true;
+    }
+    if (!changePassword && !Object.keys(updates).length) {
       sendJson(response, 400, { message: "No valid fields provided." });
       return true;
     }
 
-    const updatedUser = await User.findByIdAndUpdate(userId, updates, {
-      new: true,
+    const update = changePassword ? await passwordUpdate(body.password) : { $set: {} };
+    Object.assign(update.$set, updates);
+    const updatedUser = await User.findByIdAndUpdate(userId, update, {
+      new: true, runValidators: true,
     });
 
     if (!updatedUser) {
@@ -1351,6 +1138,9 @@ const handleUsers = async (request, response, pathname) => {
       return true;
     }
 
+    if (changePassword) {
+      await AuthSession.deleteMany({ userId: updatedUser._id, role: "user" });
+    }
     const hydratedUser = await hydrateUserProfile(updatedUser);
 
     sendJson(response, 200, {
@@ -1368,6 +1158,7 @@ const handleUsers = async (request, response, pathname) => {
       return true;
     }
 
+    await Workspace.deleteMany({ userId: deletedUser._id });
     sendJson(response, 200, { message: "User deleted." });
     return true;
   }
@@ -1376,14 +1167,24 @@ const handleUsers = async (request, response, pathname) => {
 };
 
 const handleAuth = async (request, response, pathname) => {
+  if (request.method === "GET" && pathname === "/api/auth/session") {
+    const [student, admin] = await Promise.all([
+      getRequestIdentity(request, "user"), getRequestIdentity(request, "admin"),
+    ]);
+    sendJson(response, 200, {
+      user: student ? { id: String(student.userId), name: student.user.name, email: student.user.email } : null,
+      admin: admin?.role === "admin",
+    });
+    return true;
+  }
   if (request.method === "POST" && pathname === "/api/auth/logout") {
-    await revokeAuthSession(request);
+    await endSession(request, response, "user");
     sendJson(response, 200, { message: "Signed out." });
     return true;
   }
 
   if (request.method === "POST" && pathname === "/api/auth/login") {
-    const body = await readRequestJson(request);
+    const body = await readRequestJson(request, 16 * 1024);
     const email =
       typeof body.email === "string" ? body.email.trim().toLowerCase() : "";
     const password = typeof body.password === "string" ? body.password : "";
@@ -1393,13 +1194,15 @@ const handleAuth = async (request, response, pathname) => {
       return true;
     }
 
-    const user = await User.findOne({ email, password });
+    const release = await reserveLogin(email);
+    const user = await User.findOne({ email }).select("+passwordHash +password");
 
-    if (!user) {
+    if (!(await verifyUserPassword(User, user, password))) {
       sendJson(response, 401, { message: "Email or password is incorrect." });
       return true;
     }
 
+    await release();
     if (user.blocked) {
       sendJson(response, 403, {
         message: "Your account is blocked. Please contact the admin.",
@@ -1408,7 +1211,7 @@ const handleAuth = async (request, response, pathname) => {
     }
 
     const hydratedUser = await hydrateUserProfile(user);
-    const authSession = await createAuthSession({
+    const authSession = await startSession(request, response, {
       userId: user._id,
       role: "user",
     });
@@ -1416,90 +1219,20 @@ const handleAuth = async (request, response, pathname) => {
     sendJson(response, 200, {
       message: "Login successful.",
       user: hydratedUser,
-      accessToken: authSession.token,
+      authenticated: true,
       expiresAt: authSession.expiresAt,
     });
     return true;
   }
 
-  if (
-    request.method === "POST" &&
-    (pathname === "/api/auth/request-password-reset" ||
-      pathname === "/api/auth/send-otp")
-  ) {
-    const body = await readRequestJson(request);
-    const email =
-      typeof body.email === "string" ? body.email.trim().toLowerCase() : "";
-
-    if (!email) {
-      sendJson(response, 400, { message: "Email is required." });
-      return true;
-    }
-
-    const user = await User.findOne({ email });
-
-    if (!user) {
-      sendJson(response, 404, { message: "No account found with this email." });
-      return true;
-    }
-
-    const otp = createResetRecord(email);
-    await sendResetOtpEmail(email, otp);
-
-    sendJson(response, 200, { message: "OTP sent to your email." });
-    return true;
-  }
-
-  if (
-    request.method === "POST" &&
-    (pathname === "/api/auth/reset-password" ||
-      pathname === "/api/auth/verify-otp-reset")
-  ) {
-    const body = await readRequestJson(request);
-    const email =
-      typeof body.email === "string" ? body.email.trim().toLowerCase() : "";
-    const otp = typeof body.otp === "string" ? body.otp.trim() : "";
-    const password = typeof body.password === "string" ? body.password : "";
-
-    if (!email || !otp || !password) {
-      sendJson(response, 400, {
-        message: "Email, OTP and new password are required.",
-      });
-      return true;
-    }
-
-    const user = await User.findOne({ email });
-
-    if (!user) {
-      sendJson(response, 404, { message: "No account found with this email." });
-      return true;
-    }
-
-    const record = readResetRecord(email);
-
-    if (!record) {
-      sendJson(response, 400, {
-        message: "OTP expired or not requested. Please request a new OTP.",
-      });
-      return true;
-    }
-
-    const providedOtpHash = crypto
-      .createHash("sha256")
-      .update(otp)
-      .digest("hex");
-
-    if (providedOtpHash !== record.otpHash) {
-      sendJson(response, 401, { message: "OTP is incorrect." });
-      return true;
-    }
-
-    user.password = password;
-    await user.save();
-    passwordResetOtps.delete(email);
-    await AuthSession.deleteMany({ userId: user._id, role: "user" });
-
-    sendJson(response, 200, { message: "Password updated successfully." });
+  if (request.method === "POST" && [
+    "/api/auth/request-password-reset", "/api/auth/send-otp",
+    "/api/auth/reset-password", "/api/auth/verify-otp-reset",
+  ].includes(pathname)) {
+    const body = await readRequestJson(request, 16 * 1024);
+    const result = await handlePasswordReset(request, pathname, body, sendResetOtpEmail);
+    if (result.status === 429) response.setHeader("Retry-After", result.body.retryAfterSeconds);
+    sendJson(response, result.status, result.body);
     return true;
   }
 
@@ -1509,12 +1242,18 @@ const handleAuth = async (request, response, pathname) => {
 const handleQuestions = async (request, response, pathname) => {
   if (request.method === "GET" && pathname === "/api/questions") {
     const rows = await Question.find({}).sort({ createdAt: 1 });
-    sendJson(response, 200, rows.map(normalizeQuestion));
+    const admin = (await getRequestIdentity(request))?.role === "admin";
+    sendJson(response, 200, rows.map(row => {
+      const item = normalizeQuestion(row);
+      if (!admin) delete item.answer;
+      return item;
+    }));
     return true;
   }
 
   if (request.method === "POST" && pathname === "/api/questions") {
     const body = await readRequestJson(request);
+    validateQuestion(body);
     const {
       category = "",
       question = "",
@@ -1552,6 +1291,7 @@ const handleQuestions = async (request, response, pathname) => {
 
   if (request.method === "PATCH" && questionId) {
     const body = await readRequestJson(request);
+    validateQuestion(body);
     const updates = {};
 
     if (typeof body.category === "string") {
@@ -1632,21 +1372,8 @@ const handleUnlockSolution = async (request, response, pathname) => {
 
   const source = match[1] === "problems" ? "problem" : "practice";
   const problemId = decodeURIComponent(match[2]);
-  const body = await readRequestJson(request);
-  const email =
-    typeof body.userEmail === "string" ? body.userEmail.trim().toLowerCase() : "";
-
-  if (!email) {
-    sendJson(response, 400, { message: "User email is required." });
-    return true;
-  }
-
-  const user = await User.findOne({ email }).lean();
-
-  if (!user) {
-    sendJson(response, 404, { message: "User not found." });
-    return true;
-  }
+  const user = await requireStudent(request, response);
+  if (!user) return true;
 
   const problem =
     source === "problem"
@@ -1658,13 +1385,18 @@ const handleUnlockSolution = async (request, response, pathname) => {
     return true;
   }
 
+  if (problem.premiumModule &&
+      !(await requireProblemAccess(request, response, sendJson, problem.premiumModule))) {
+    return true;
+  }
+
   if (!problem.solution && !problem.explanation) {
     sendJson(response, 404, { message: "No solution is available." });
     return true;
   }
 
   const acceptedSubmissions = await Submission.find({
-    userEmail: email,
+    userId: user._id,
     status: "Accepted",
   })
     .select("problemId problemSlug")
@@ -1678,13 +1410,12 @@ const handleUnlockSolution = async (request, response, pathname) => {
   );
   const earnedCredits = Math.floor(solvedProblemKeys.size / 3);
   const unlockKey = `${source}:${problem._id.toString()}`;
-  const currentUser = await User.findById(user._id).lean();
-  const existingUnlocks = Array.isArray(currentUser?.stats?.unlockedSolutions)
-    ? currentUser.stats.unlockedSolutions
+  const existingUnlocks = Array.isArray(user.stats?.unlockedSolutions)
+    ? user.stats.unlockedSolutions
     : [];
   let usedCredits = Math.max(
     0,
-    Number(currentUser?.stats?.solutionCreditsUsed) || 0,
+    Number(user.stats?.solutionCreditsUsed) || 0,
   );
 
   if (!existingUnlocks.includes(unlockKey)) {
@@ -1726,7 +1457,7 @@ const handleUnlockSolution = async (request, response, pathname) => {
         Number(latestUser?.stats?.solutionCreditsUsed) || 0,
       );
 
-      if (!latestUnlocks.includes(unlockKey) && earnedCredits <= usedCredits) {
+      if (!latestUnlocks.includes(unlockKey)) {
         sendJson(response, 402, {
           message: "You do not have enough solution credits.",
           availableCredits: 0,
@@ -1746,25 +1477,47 @@ const handleUnlockSolution = async (request, response, pathname) => {
   return true;
 };
 
-const handleAiProblemHelp = async (request, response, pathname) => {
+const handleAiProblemHelp = async (request, response, pathname, reservation) => {
+  if (pathname === "/api/ai/mentor-access" && request.method === "GET") {
+    sendJson(response, 200, await mentorAccess(request));
+    return true;
+  }
   if (pathname !== "/api/ai/problem-help" || request.method !== "POST") {
     return false;
   }
 
-  let body;
+  const { premium, releaseDaily } = reservation;
   try {
-    body = await readRequestJson(request);
-  } catch (error) {
-    sendJson(response, 400, { message: error.message });
-    return true;
-  }
-
-  try {
-    const result = await generateProblemHelp(body);
+    const body = await readRequestJson(request, 128 * 1024);
+    const mode = body.mode ?? "chat";
+    if (!["chat", "review", "optimize", "interview"].includes(mode)) {
+      throw Object.assign(new Error("Choose a supported mentor mode."), { statusCode: 400 });
+    }
+    if (mode !== "chat" && !premium) {
+      await releaseDaily();
+      sendJson(response, 403, { code: "MENTOR_PREMIUM_REQUIRED", message: "Premium access has ended. Switch to standard chat to continue." });
+      return true;
+    }
+    const id = typeof body.problemId === "string" ? body.problemId.trim() : "";
+    if (!id) throw Object.assign(new Error("Problem ID is required."), { statusCode: 400 });
+    const problem = body.questionSource === "practice"
+      ? await findPracticeQuestionDataByIdOrSlug(id)
+      : await findProblemByIdOrSlug(id);
+    if (!problem || (problem.status && problem.status !== "published")) throw Object.assign(new Error("Problem not found."), { statusCode: 404 });
+    if (problem.premiumModule &&
+        !(await requireProblemAccess(request, response, sendJson, problem.premiumModule))) {
+      await releaseDaily();
+      return true;
+    }
+    const result = await generateProblemHelp({
+      messages: body.messages, problemContext: normalizeProblem(problem), mode,
+      workspace: body.workspace,
+    });
     sendJson(response, 200, result);
   } catch (error) {
+    await releaseDaily();
     sendJson(response, error.statusCode || 502, {
-      message: error.message || "AI Help could not answer the request.",
+      message: error.statusCode === 400 ? error.message : "AI Help could not answer the request.",
     });
   }
 
@@ -1799,62 +1552,7 @@ const findExistingProblemSlug = async (slug, excludedId = "") => {
 
 const handleProblems = async (request, response, pathname, url) => {
   if (request.method === "GET" && pathname === "/api/problems") {
-    const page = Math.max(
-      1,
-      Number.parseInt(url.searchParams.get("page") || "1", 10),
-    );
-    const limit = Math.min(
-      100,
-      Math.max(1, Number.parseInt(url.searchParams.get("limit") || "20", 10)),
-    );
-    const search = (url.searchParams.get("search") || "").trim();
-    const difficulty = (url.searchParams.get("difficulty") || "").trim();
-    const programmingLanguage = (
-      url.searchParams.get("programmingLanguage") ||
-      url.searchParams.get("language") ||
-      ""
-    ).trim();
-    const status = (url.searchParams.get("status") || "").trim();
-    const tag = (url.searchParams.get("tag") || "").trim();
-    const includeHidden = url.searchParams.get("includeHidden") === "1";
-    const query = {};
-
-    if (search) {
-      query.$or = [
-        { title: { $regex: search, $options: "i" } },
-        { slug: { $regex: search, $options: "i" } },
-        { tags: { $regex: search, $options: "i" } },
-      ];
-    }
-
-    if (difficulty) {
-      query.difficulty = difficulty;
-    }
-
-    if (programmingLanguage) {
-      query.$and = [
-        ...(query.$and || []),
-        {
-          $or: [
-            {
-              programmingLanguage: {
-                $regex: `^${programmingLanguage}$`,
-                $options: "i",
-              },
-            },
-            { language: { $regex: `^${programmingLanguage}$`, $options: "i" } },
-          ],
-        },
-      ];
-    }
-
-    if (status) {
-      query.status = status;
-    }
-
-    if (tag) {
-      query.tags = { $regex: `^${tag}$`, $options: "i" };
-    }
+    const { query, page, limit, includeHidden } = problemListParams(url.searchParams);
 
     const [rows, total] = await Promise.all([
       Problem.find(query)
@@ -1901,7 +1599,7 @@ const handleProblems = async (request, response, pathname, url) => {
       return true;
     }
 
-    sendJson(response, 200, normalizeProblem(problem, { includeHidden }));
+    sendJson(response, 200, normalizeProblem(problem, { includeHidden, includeHints: true }));
     return true;
   }
 
@@ -1997,13 +1695,7 @@ const handleProblemSheet = async (request, response, pathname) => {
 
   if (request.method === "PUT") {
     const body = await readRequestJson(request);
-    const problemIds = Array.isArray(body.problemIds)
-      ? [
-          ...new Set(
-            body.problemIds.map((id) => String(id).trim()).filter(Boolean),
-          ),
-        ]
-      : [];
+    const problemIds = objectIds(body.problemIds);
     const problems = problemIds.length
       ? await Problem.find({ _id: { $in: problemIds } }).lean()
       : [];
@@ -2071,6 +1763,9 @@ const normalizeModule = (doc) => {
   return {
     id: row._id.toString(),
     languageId: row.languageId?.toString?.() || String(row.languageId || ""),
+    ...(row.moduleType === "final_assessment" ? { moduleType: row.moduleType, assessment: row.assessment } : {}),
+    level: row.level || "",
+    objective: row.objective || "",
     title: row.title,
     description: row.description || "",
     order: row.order ?? 0,
@@ -2096,82 +1791,34 @@ const normalizePracticeQuestion = (doc, problem = null) => {
   };
 };
 
-const getActiveQuestionCountsByLanguage = async (languages) => {
-  const modules = await Module.find({
-    languageId: { $in: languages.map((language) => language._id) },
-  })
-    .select("_id languageId")
-    .lean();
-  const moduleLanguageMap = new Map(
-    modules.map((moduleDoc) => [
-      moduleDoc._id.toString(),
-      moduleDoc.languageId.toString(),
-    ]),
-  );
-  const activeCounts = modules.length
-    ? await PracticeQuestion.aggregate([
-        {
-          $match: {
-            moduleId: { $in: modules.map((moduleDoc) => moduleDoc._id) },
-            status: "active",
-          },
-        },
-        { $group: { _id: "$moduleId", count: { $sum: 1 } } },
-      ])
-    : [];
-  const counts = new Map();
-  activeCounts.forEach((row) => {
-    const languageId = moduleLanguageMap.get(row._id.toString());
-    if (languageId)
-      counts.set(languageId, (counts.get(languageId) || 0) + row.count);
-  });
-  return counts;
-};
-
-const getResolvedPracticeQuestions = async (moduleId, status) => {
-  const rows = await PracticeQuestion.find(
-    status ? { moduleId, status } : { moduleId },
-  )
-    .sort({ order: 1, createdAt: 1 })
-    .lean();
-  const globalIds = rows
-    .filter(
-      (row) =>
-        row.questionType === "global" || (!row.questionType && row.problemId),
-    )
-    .map((row) => row.problemId)
-    .filter(Boolean);
-  const practiceIds = rows
-    .filter(
-      (row) =>
-        row.questionType === "practice" ||
-        (!row.questionType && row.questionId),
-    )
-    .map((row) => row.questionId)
-    .filter(Boolean);
-  const [problems, practiceData] = await Promise.all([
-    globalIds.length
-      ? Problem.find({ _id: { $in: globalIds } }).lean()
-      : Promise.resolve([]),
-    practiceIds.length
-      ? PracticeQuestionData.find({ _id: { $in: practiceIds } }).lean()
-      : Promise.resolve([]),
+async function profilePaths(userId) {
+  const [languages, units] = await Promise.all([
+    Language.find({}).select("name slug icon").sort({ order: 1, name: 1 }).lean(),
+    Module.find({}).select("languageId title moduleType assessment").sort({ order: 1, title: 1 }).lean(),
   ]);
-  const problemMap = new Map(
-    problems.map((problem) => [problem._id.toString(), problem]),
-  );
-  const dataMap = new Map(
-    practiceData.map((question) => [question._id.toString(), question]),
-  );
-  return rows.flatMap((row) => {
-    const type = row.questionType || (row.questionId ? "practice" : "global");
-    const question =
-      type === "practice"
-        ? dataMap.get(String(row.questionId))
-        : problemMap.get(String(row.problemId));
-    return question ? [normalizePracticeQuestion(row, question)] : [];
-  });
-};
+  const ids = units.map(unit => unit._id);
+  const [groups, latest, visits, grants] = await Promise.all([
+    loadExercises(ids, userId, "roadmap"),
+    visibleAssessments(units, userId),
+    Workspace.distinct("target", { userId, source: "module", target: { $in: ids.map(String) } }),
+    getActiveEntitlements(userId),
+  ]);
+  const opened = new Set(visits);
+  const permissions = grants.map(grant => grant.module);
+  const byLanguage = new Map();
+  for (const unit of units) {
+    const key = String(unit.languageId);
+    if (!byLanguage.has(key)) byLanguage.set(key, []);
+    byLanguage.get(key).push(unit);
+  }
+  return { account: String(userId), items: languages.map(language => {
+    const id = String(language._id);
+    const modules = byLanguage.get(id) || [];
+    const finals = pathAssessmentStates(modules, groups, userId, permissions, latest);
+    return { id, name: language.name, slug: language.slug, icon: language.icon,
+      ...summarizeLanguage(modules, groups, finals, opened, permissions) };
+  }) };
+}
 
 const handleStudentPractice = async (request, response, pathname) => {
   if (request.method !== "GET" || !pathname.startsWith("/api/practice/"))
@@ -2181,11 +1828,21 @@ const handleStudentPractice = async (request, response, pathname) => {
     const languages = await Language.find({})
       .sort({ order: 1, name: 1 })
       .lean();
-    const counts = await getActiveQuestionCountsByLanguage(languages);
+    const units = await Module.find({}).select("_id languageId moduleType assessment.status").lean();
+    const groups = await loadExercises(units.map(unit => unit._id));
+    const counts = new Map();
+    const finalCounts = new Map();
+    for (const unit of units) {
+      const key = String(unit.languageId);
+      if (!counts.has(key)) counts.set(key, new Set());
+      if (unit.assessment?.status === "published") finalCounts.set(key, (finalCounts.get(key) || 0) + 1);
+      for (const exercise of groups.get(String(unit._id))) counts.get(key).add(exercise.key);
+    }
     sendJson(response, 200, {
       items: languages.map((language) => ({
         ...normalizeLanguage(language),
-        questionCount: counts.get(language._id.toString()) || 0,
+        questionCount: counts.get(String(language._id))?.size || 0,
+        assessmentCount: finalCounts.get(String(language._id)) || 0,
       })),
     });
     return true;
@@ -2204,22 +1861,36 @@ const handleStudentPractice = async (request, response, pathname) => {
     const modules = await Module.find({ languageId: language._id })
       .sort({ order: 1, title: 1 })
       .lean();
-    const counts = await Promise.all(
-      modules.map(async (moduleDoc) => [
-        moduleDoc._id.toString(),
-        await PracticeQuestion.countDocuments({
-          moduleId: moduleDoc._id,
-          status: "active",
-        }),
-      ]),
-    );
-    const countMap = new Map(counts);
+    const { identity, modules: entitlements } = await getRequestEntitlementModules(request);
+    const userId = identity?.role === "user" ? identity.userId : null;
+    const ids = modules.map(unit => unit._id);
+    const [groups, visits] = await Promise.all([
+      loadExercises(ids, userId, "roadmap"),
+      userId ? Workspace.distinct("target", { userId, source: "module", target: { $in: ids.map(String) } }) : [],
+    ]);
+    const opened = new Set(visits);
+    const finals = await assessmentStates(modules, groups, userId, entitlements);
+    const exercises = [...groups.values()].flat();
+    const items = [];
+    for (const unit of modules) {
+      const id = String(unit._id);
+      if (unit.moduleType === "final_assessment") {
+        const assessment = finals.get(id);
+        if (!assessment) continue;
+        const completed = assessment.status === "passed";
+        exercises.push({ key: "assessment:" + id, completed });
+        items.push({ ...normalizeModule(unit), assessment, title: assessment.title || unit.title,
+          completed, questionCount: assessment.count, solvedCount: 0,
+          progress: completed ? 100 : 0, canPractice: false });
+      } else {
+        items.push({ ...normalizeModule(unit), ...roadmapDetails(unit, groups.get(id), entitlements),
+          opened: opened.has(id), ...summarizeExercises(groups.get(id)) });
+      }
+    }
     sendJson(response, 200, {
       language: normalizeLanguage(language),
-      items: modules.map((moduleDoc) => ({
-        ...normalizeModule(moduleDoc),
-        questionCount: countMap.get(moduleDoc._id.toString()) || 0,
-      })),
+      account: userId ? String(userId) : null,
+      progress: summarizeExercises(exercises), items,
     });
     return true;
   }
@@ -2236,38 +1907,25 @@ const handleStudentPractice = async (request, response, pathname) => {
           languageId: language._id,
         }).lean()
       : null;
-    if (!moduleDoc) {
+    if (!moduleDoc || moduleDoc.moduleType === "final_assessment") {
       sendJson(response, 404, {
         message: "Module not found in this learning path.",
       });
       return true;
     }
-    const { modules } = await getRequestEntitlementModules(request);
-    const items = await getResolvedPracticeQuestions(moduleDoc._id, "active");
+    const { identity, modules } = await getRequestEntitlementModules(request);
+    const userId = identity?.role === "user" ? identity.userId : null;
+    const groups = await loadExercises([moduleDoc._id], userId, "questions");
+    const exercises = groups.get(String(moduleDoc._id));
     sendJson(response, 200, {
       language: normalizeLanguage(language),
-      module: normalizeModule(moduleDoc),
-      items: items.map((item) => {
-        const question = item.question;
-        if (
-          !question?.premiumModule ||
-          modules.includes(question.premiumModule)
-        ) {
-          return item;
-        }
-
-        return {
-          ...item,
-          question: {
-            id: question.id,
-            title: question.title,
-            slug: question.slug,
-            difficulty: question.difficulty,
-            premiumModule: question.premiumModule,
-            locked: true,
-          },
-        };
-      }),
+      account: userId ? String(userId) : null,
+      module: { ...normalizeModule(moduleDoc), ...roadmapDetails(moduleDoc, exercises, modules), ...summarizeExercises(exercises) },
+      items: exercises.map(({ link, question, completed }) => ({
+        ...normalizePracticeQuestion(link),
+        completed,
+        question: normalizeVisibleProblem(question, modules),
+      })),
     });
     return true;
   }
@@ -2296,67 +1954,7 @@ const findPracticeQuestionDataByIdOrSlug = async (
 
 const handlePracticeQuestionData = async (request, response, pathname, url) => {
   if (request.method === "GET" && pathname === "/api/practice-question-data") {
-    const page = Math.max(
-      1,
-      Number.parseInt(url.searchParams.get("page") || "1", 10),
-    );
-    const limit = Math.min(
-      100,
-      Math.max(1, Number.parseInt(url.searchParams.get("limit") || "20", 10)),
-    );
-    const search = (url.searchParams.get("search") || "").trim();
-    const difficulty = (url.searchParams.get("difficulty") || "").trim();
-    const programmingLanguage = (
-      url.searchParams.get("programmingLanguage") ||
-      url.searchParams.get("language") ||
-      ""
-    ).trim();
-    const status = (url.searchParams.get("status") || "").trim();
-    const tag = (url.searchParams.get("tag") || "").trim();
-    const includeHidden = url.searchParams.get("includeHidden") === "1";
-    const query = {};
-
-    if (search) {
-      query.$or = [
-        { title: { $regex: search, $options: "i" } },
-        { slug: { $regex: search, $options: "i" } },
-        { tags: { $regex: search, $options: "i" } },
-      ];
-    }
-
-    if (difficulty) {
-      query.difficulty = difficulty;
-    }
-
-    if (programmingLanguage) {
-      query.$and = [
-        ...(query.$and || []),
-        {
-          $or: [
-            {
-              programmingLanguage: {
-                $regex: `^${programmingLanguage}$`,
-                $options: "i",
-              },
-            },
-            {
-              language: {
-                $regex: `^${programmingLanguage}$`,
-                $options: "i",
-              },
-            },
-          ],
-        },
-      ];
-    }
-
-    if (status) {
-      query.status = status;
-    }
-
-    if (tag) {
-      query.tags = { $regex: `^${tag}$`, $options: "i" };
-    }
+    const { query, page, limit, includeHidden } = problemListParams(url.searchParams);
 
     const [rows, total] = await Promise.all([
       PracticeQuestionData.find(query)
@@ -2407,7 +2005,7 @@ const handlePracticeQuestionData = async (request, response, pathname, url) => {
     sendJson(
       response,
       200,
-      normalizePracticeQuestionData(questionData, { includeHidden }),
+      normalizePracticeQuestionData(questionData, { includeHidden, includeHints: true }),
     );
     return true;
   }
@@ -2524,7 +2122,7 @@ const handleProblemTags = async (request, response, pathname) => {
 const handleLanguages = async (request, response, pathname) => {
   if (pathname === "/api/languages/reorder" && request.method === "PUT") {
     const body = await readRequestJson(request);
-    const orderedIds = Array.isArray(body.orderedIds) ? body.orderedIds : [];
+    const orderedIds = objectIds(body.orderedIds);
 
     await Promise.all(
       orderedIds.map((id, index) =>
@@ -2654,6 +2252,10 @@ const handleLanguages = async (request, response, pathname) => {
   if (languageId && request.method === "DELETE") {
     const modules = await Module.find({ languageId }).select("_id").lean();
     const moduleIds = modules.map((row) => row._id);
+    if (await AssessmentAttempt.exists({ moduleId: { $in: moduleIds } })) {
+      sendJson(response, 409, { message: "This path has assessment records. Unpublish assessments instead." });
+      return true;
+    }
 
     await PracticeQuestion.deleteMany({ moduleId: { $in: moduleIds } });
     await Module.deleteMany({ languageId });
@@ -2671,10 +2273,15 @@ const handleLanguages = async (request, response, pathname) => {
   return false;
 };
 
+function validRoadmapFields(body) {
+  return (!("level" in body) || ["", "Beginner", "Intermediate", "Advanced"].includes(body.level)) &&
+    (!("objective" in body) || (typeof body.objective === "string" && body.objective.trim().length <= 300));
+}
+
 const handleModules = async (request, response, pathname) => {
   if (pathname === "/api/modules/reorder" && request.method === "PUT") {
     const body = await readRequestJson(request);
-    const orderedIds = Array.isArray(body.orderedIds) ? body.orderedIds : [];
+    const orderedIds = objectIds(body.orderedIds);
 
     await Promise.all(
       orderedIds.map((id, index) =>
@@ -2708,7 +2315,7 @@ const handleModules = async (request, response, pathname) => {
     sendJson(response, 200, {
       items: rows.map((row) => ({
         ...normalizeModule(row),
-        questionCount: countMap[row._id.toString()] || 0,
+        questionCount: row.assessment?.items.length || countMap[row._id.toString()] || 0,
       })),
     });
     return true;
@@ -2717,6 +2324,10 @@ const handleModules = async (request, response, pathname) => {
   if (languageModulesMatch && request.method === "POST") {
     const languageId = decodeURIComponent(languageModulesMatch[1]);
     const body = await readRequestJson(request);
+    if (!validRoadmapFields(body)) {
+      sendJson(response, 400, { message: "Choose a valid level and limit the objective to 300 characters." });
+      return true;
+    }
     const title = String(body.title || "").trim();
     const description = String(body.description || "").trim();
 
@@ -2734,6 +2345,9 @@ const handleModules = async (request, response, pathname) => {
 
     const count = await Module.countDocuments({ languageId });
     const moduleDoc = await Module.create({
+      ...await assessmentFields(body),
+      level: body.level || "",
+      objective: body.objective?.trim() || "",
       languageId,
       title,
       description,
@@ -2764,7 +2378,21 @@ const handleModules = async (request, response, pathname) => {
 
   if (moduleId && request.method === "PUT") {
     const body = await readRequestJson(request);
+    if (!validRoadmapFields(body)) {
+      sendJson(response, 400, { message: "Choose a valid level and limit the objective to 300 characters." });
+      return true;
+    }
     const updates = {};
+    if ("moduleType" in body || "assessment" in body) {
+      const existing = await Module.findById(moduleId).lean();
+      if (!existing || body.moduleType !== (existing.moduleType || "practice")) {
+        sendJson(response, 400, { message: "Create a new module to change its type." });
+        return true;
+      }
+      Object.assign(updates, await assessmentFields(body));
+    }
+    if ("level" in body) updates.level = body.level;
+    if ("objective" in body) updates.objective = body.objective.trim();
 
     if ("title" in body) updates.title = String(body.title || "").trim();
     if ("description" in body)
@@ -2789,6 +2417,10 @@ const handleModules = async (request, response, pathname) => {
   }
 
   if (moduleId && request.method === "DELETE") {
+    if (await AssessmentAttempt.exists({ moduleId })) {
+      sendJson(response, 409, { message: "This module has assessment records. Set its status to draft to close enrollment." });
+      return true;
+    }
     await PracticeQuestion.deleteMany({ moduleId });
     const deleted = await Module.findByIdAndDelete(moduleId);
 
@@ -2810,13 +2442,13 @@ const handlePracticeQuestions = async (request, response, pathname) => {
   );
 
   if (reorderMatch && request.method === "PUT") {
-    const moduleId = decodeURIComponent(reorderMatch[1]);
+    const [moduleId] = objectIds([decodeURIComponent(reorderMatch[1])]);
     const body = await readRequestJson(request);
-    const orderedIds = Array.isArray(body.orderedIds) ? body.orderedIds : [];
+    const orderedIds = objectIds(body.orderedIds);
 
     await Promise.all(
       orderedIds.map((id, index) =>
-        PracticeQuestion.findByIdAndUpdate(id, { order: index }),
+        PracticeQuestion.updateOne({ _id: id, moduleId }, { $set: { order: index } }),
       ),
     );
 
@@ -2901,22 +2533,11 @@ const handlePracticeQuestions = async (request, response, pathname) => {
   if (moduleQuestionsMatch && request.method === "POST") {
     const moduleId = decodeURIComponent(moduleQuestionsMatch[1]);
     const body = await readRequestJson(request);
-    const problemIds = (
-      Array.isArray(body.problemIds) ? body.problemIds : [body.problemId]
-    )
-      .map((id) => String(id || "").trim())
-      .filter(Boolean)
-      .filter((id, index, list) => list.indexOf(id) === index);
-    const practiceQuestionIds = (
-      Array.isArray(body.practiceQuestionIds)
-        ? body.practiceQuestionIds
-        : Array.isArray(body.questionIds)
-          ? body.questionIds
-          : [body.practiceQuestionId || body.questionId]
-    )
-      .map((id) => String(id || "").trim())
-      .filter(Boolean)
-      .filter((id, index, list) => list.indexOf(id) === index);
+    const problemIds = objectIds(body.problemIds ??
+      (body.problemId ? [body.problemId] : []));
+    const singlePracticeId = body.practiceQuestionId || body.questionId;
+    const practiceQuestionIds = objectIds(body.practiceQuestionIds ?? body.questionIds ??
+      (singlePracticeId ? [singlePracticeId] : []));
 
     if (!problemIds.length && !practiceQuestionIds.length) {
       sendJson(response, 400, {
@@ -2933,6 +2554,10 @@ const handlePracticeQuestions = async (request, response, pathname) => {
       return true;
     }
 
+    if (moduleDoc.moduleType === "final_assessment") {
+      sendJson(response, 400, { message: "Select assessment questions in Edit Module." });
+      return true;
+    }
     const [problems, practiceQuestions] = await Promise.all([
       problemIds.length
         ? Problem.find({ _id: { $in: problemIds } })
@@ -3150,6 +2775,72 @@ const getContestSettingsDoc = async () => {
   return ContestSettings.create({ key: "default" });
 };
 
+const handleLearning = async (request, response, pathname, url) => {
+  if (request.method === "GET" && pathname === "/api/admin/learning/leaderboard") {
+    const identity = await getRequestIdentity(request);
+    if (identity?.role !== "admin") {
+      sendJson(response, 403, { message: "Administrator access is required." });
+      return true;
+    }
+    const settings = normalizeContestSettings(await getContestSettingsDoc());
+    sendJson(response, 200, { items: await leaderboard(settings, true) });
+    return true;
+  }
+  if (!pathname.startsWith("/api/learning/")) return false;
+  const user = await requireStudent(request, response);
+  if (!user) return true;
+  if (await handleWorkspace(request, response, pathname, user._id, sendJson)) return true;
+  if (request.method === "GET" && pathname === "/api/learning/submissions") {
+    sendJson(response, 200, await submissionHistory(user._id, url.searchParams));
+    return true;
+  }
+  if (request.method === "GET" && pathname === "/api/learning/paths") {
+    sendJson(response, 200, await profilePaths(user._id));
+    return true;
+  }
+  if (request.method === "GET" && pathname === "/api/learning/experience") {
+    sendJson(response, 200, await profileExperience(user._id));
+    return true;
+  }
+  if (request.method === "GET" && pathname === "/api/learning/analytics") {
+    sendJson(response, 200, await profileAnalytics(user._id));
+    return true;
+  }
+  if (request.method === "GET" && pathname === "/api/learning/activity") {
+    sendJson(response, 200, await profileActivity(user._id));
+    return true;
+  }
+  if (request.method === "GET" && pathname === "/api/learning/dashboard") {
+    const settings = normalizeContestSettings(await ContestSettings.findOne({ key: "default" }));
+    sendJson(response, 200, { ...await studentDashboard(user._id, settings), account: String(user._id) });
+    return true;
+  }
+  if (request.method === "GET" && pathname === "/api/learning/leaderboard") {
+    const settings = normalizeContestSettings(await getContestSettingsDoc());
+    sendJson(response, 200, { items: await leaderboard(settings) });
+    return true;
+  }
+  if (request.method !== "POST") return false;
+  const body = await readRequestJson(request, 64 * 1024);
+  if (pathname === "/api/learning/attempts") {
+    const settings = normalizeContestSettings(await getContestSettingsDoc());
+    sendJson(response, 201, await startAttempt(user._id, body, settings));
+    return true;
+  }
+  const match = pathname.match(/^\/api\/learning\/attempts\/([a-f0-9]{24})\/(answer|finish)$/);
+  if (!match) return false;
+  if (match[2] === "answer") {
+    sendJson(response, 200, await recordAnswer(user._id, match[1], body));
+  } else {
+    const result = await finishAttempt(user._id, match[1]);
+    sendJson(response, 200, {
+      score: result.score, totalQuestions: result.itemIds.length,
+      elapsedSeconds: result.elapsedSeconds, user: await hydrateUserProfile(user),
+    });
+  }
+  return true;
+};
+
 const handleContestSettings = async (request, response, pathname) => {
   if (pathname !== "/api/contest-settings") {
     return false;
@@ -3197,10 +2888,8 @@ const handleContestSettings = async (request, response, pathname) => {
       updates.endAt = body.endAt ? new Date(body.endAt) : null;
     }
 
-    if (Array.isArray(body.selectedQuestionIds)) {
-      updates.selectedQuestionIds = body.selectedQuestionIds
-        .map((item) => (typeof item === "string" ? item.trim() : ""))
-        .filter(Boolean);
+    if ("selectedQuestionIds" in body) {
+      updates.selectedQuestionIds = objectIds(body.selectedQuestionIds);
     }
 
     if (typeof body.showLeaderboardToUsers === "boolean") {
@@ -3227,10 +2916,8 @@ const handleContestSettings = async (request, response, pathname) => {
       );
     }
 
-    if (Array.isArray(body.selectedQuizQuestionIds)) {
-      updates.selectedQuizQuestionIds = body.selectedQuizQuestionIds
-        .map((item) => (typeof item === "string" ? item.trim() : ""))
-        .filter(Boolean);
+    if ("selectedQuizQuestionIds" in body) {
+      updates.selectedQuizQuestionIds = objectIds(body.selectedQuizQuestionIds);
     }
 
     const settingsDoc = await getContestSettingsDoc();
@@ -3248,19 +2935,29 @@ const handleContestSettings = async (request, response, pathname) => {
 };
 
 export const handleApiRequest = async (request, response) => {
-  const url = new URL(request.url, "http://localhost");
+  const url = URL.parse(request.url, "http://localhost");
+  try {
+    if (!url || decodeURIComponent(url.pathname).includes("\0")) throw new URIError();
+  } catch {
+    setSecurityHeaders(response, { api: true });
+    request.resume();
+    sendJson(response, 400, { message: "Invalid request path." });
+    return true;
+  }
   const { pathname } = url;
 
   if (!pathname.startsWith("/api/")) {
     return false;
   }
 
+  setSecurityHeaders(response, { api: true });
+  if (!allowBrowserRequest(request, response, pathname)) {
+    request.resume();
+    sendJson(response, 403, { code: "CSRF_REJECTED", message: "Request origin or security header was rejected." });
+    return true;
+  }
   if (request.method === "OPTIONS") {
-    response.writeHead(204, {
-      "Access-Control-Allow-Origin": process.env.CORS_ORIGIN || "*",
-      "Access-Control-Allow-Methods": "GET,POST,PUT,PATCH,DELETE,OPTIONS",
-      "Access-Control-Allow-Headers": "Content-Type,Authorization",
-    });
+    response.writeHead(204);
     response.end();
     return true;
   }
@@ -3270,21 +2967,24 @@ export const handleApiRequest = async (request, response) => {
       status: "ok",
       dbReadyState: mongoose.connection.readyState,
       mailReady,
-      ...(mailLastError ? { mailError: mailLastError } : {}),
     });
     return true;
   }
 
   try {
+    await connectDb().catch(() => { throw new RateStoreUnavailable(); });
+    const reservation = await limitApiRequest(request, pathname);
+    if (await handleDeveloper(request, response, url, { sendJson, requireStudent, profilePaths })) return true;
+
+    if (await handleAssessment(request, response, pathname, sendJson, judgeTest)) return true;
+
     if (await handleCompile(request, response, pathname)) {
       return true;
     }
 
-    if (await handleAiProblemHelp(request, response, pathname)) {
+    if (await handleAiProblemHelp(request, response, pathname, reservation)) {
       return true;
     }
-
-    await connectDb();
 
     const userResourceMatch = pathname.match(
       /^\/api\/users\/([a-fA-F0-9]{24})$/,
@@ -3341,9 +3041,9 @@ export const handleApiRequest = async (request, response) => {
 
       let rawPayload;
       try {
-        rawPayload = await readRequestText(request);
+        rawPayload = (await readBytes(request)).toString("utf8");
       } catch (error) {
-        sendJson(response, error.message.includes("1 MB limit") ? 413 : 400, {
+        sendJson(response, error.statusCode || 400, {
           message: error.message,
         });
         return true;
@@ -3400,6 +3100,8 @@ export const handleApiRequest = async (request, response) => {
       response.end("You have been unsubscribed from daily challenge emails.");
       return true;
     }
+
+    if (await handleLearning(request, response, pathname, url)) return true;
 
     if (await handleVerifySolution(request, response, pathname)) {
       return true;
@@ -3468,41 +3170,28 @@ export const handleApiRequest = async (request, response) => {
     sendJson(response, 404, { message: "API route not found." });
     return true;
   } catch (error) {
-    const errorMessage = error?.message || "";
+    if (error instanceof RateLimitError || error instanceof RateStoreUnavailable) {
+      request.resume();
+      const limited = error instanceof RateLimitError;
+      const retryAfterSeconds = limited ? error.retryAfterSeconds : 5;
+      response.setHeader("Retry-After", String(retryAfterSeconds));
+      sendJson(response, limited ? 429 : 503, {
+        code: limited ? "RATE_LIMITED" : "RATE_STORE_UNAVAILABLE",
+        message: error.message,
+        retryAfterSeconds,
+      });
+      return true;
+    }
     const duplicateField = error?.keyPattern
       ? Object.keys(error.keyPattern)[0]
       : "";
     const isDuplicateRecord = error?.code === 11000;
     const isInvalidObjectId = error instanceof mongoose.Error.CastError;
     const isValidationError = error instanceof mongoose.Error.ValidationError;
-    const isConfigError =
-      /MONGODB_URI is missing/i.test(errorMessage) ||
-      /URI|connection string|SRV|MongoParseError|Invalid scheme/i.test(
-        errorMessage,
-      );
-    const isDbConnectionError =
-      error?.name === "MongooseServerSelectionError" ||
-      /Server selection timed out|Could not connect to any servers|ENOTFOUND|ECONNREFUSED|ECONNRESET|timed out|querySrv|SSL|authentication failed|bad auth|IP whitelist|IP allowlist/i.test(
-        error?.message || "",
-      );
-    const isResendError = /Resend API error|Resend is not configured/i.test(
-      errorMessage,
-    );
     const hasExplicitStatusCode =
       Number.isInteger(error?.statusCode) &&
       error.statusCode >= 400 &&
       error.statusCode < 600;
-    if (
-      !isDuplicateRecord &&
-      !isInvalidObjectId &&
-      !isValidationError &&
-      !isConfigError &&
-      !isDbConnectionError &&
-      !isResendError
-    ) {
-      console.error("API request failed:", error);
-    }
-
     const statusCode = hasExplicitStatusCode
       ? error.statusCode
       : isDuplicateRecord
@@ -3519,20 +3208,12 @@ export const handleApiRequest = async (request, response) => {
       : isInvalidObjectId
         ? "Invalid record id."
         : isValidationError
-          ? Object.values(error.errors || {})
-              .map((item) => item.message)
-              .filter(Boolean)
-              .join(" ") || error.message
-          : isConfigError
-            ? `Database configuration error: ${error.message}`
-            : isDbConnectionError
-              ? `Database connection failed: ${error.message}. Check MONGODB_URI, MongoDB Atlas Network Access (IP allowlist), and database user credentials.`
-              : isResendError
-                ? `Email delivery failed: ${error.message}`
-                : hasExplicitStatusCode
-                  ? error.message
-                  : "Database error.";
+          ? "Invalid record data."
+          : hasExplicitStatusCode && statusCode < 500
+            ? error.message
+            : "The request could not be completed. Please try again later.";
 
+    if (statusCode >= 500) console.error("API request failed.", { statusCode });
     sendJson(response, statusCode, { message });
     return true;
   }

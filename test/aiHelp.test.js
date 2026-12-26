@@ -50,15 +50,13 @@ test("sends a bounded tutor request and returns the assistant response", async (
     body.systemInstruction.parts[0].text,
     /without writing a complete submission or full solution/,
   );
-  assert.match(body.systemInstruction.parts[0].text, /Rotate a string/);
-  assert.match(body.systemInstruction.parts[0].text, /Sample 1 input: abc bca/);
-  assert.match(body.systemInstruction.parts[0].text, /class Main/);
+  assert.match(body.contents[0].parts[0].text, /Rotate a string/);
+  assert.match(body.contents[0].parts[0].text, /Sample 1 input: abc bca/);
+  assert.match(body.contents[0].parts[0].text, /class Main/);
   assert.match(body.systemInstruction.parts[0].text, /helpful Markdown/);
   assert.equal(body.contents.length, 1);
-  assert.deepEqual(body.contents[0], {
-    role: "user",
-    parts: [{ text: "How should I approach this?" }],
-  });
+  assert.equal(body.contents[0].role, "user");
+  assert.equal(body.contents[0].parts.at(-1).text, "How should I approach this?");
 });
 
 test("reports missing AI configuration explicitly", async () => {
@@ -151,4 +149,33 @@ test("maps assistant messages to Gemini model turns", async () => {
     body.contents.map((content) => content.role),
     ["user", "model", "user"],
   );
+});
+
+test("mentor isolates the latest code and bounded public result from system instructions", async () => {
+  let body;
+  const options = { apiKey: "test", fetchImpl: async (_, request) => {
+    body = JSON.parse(request.body);
+    return { ok: true, json: async () => ({ candidates: [{ content: { parts: [{ text: "Try tracing." }] } }] }) };
+  }};
+  const messages = [{ role: "user", content: "Debug this" }];
+  const workspace = { language: "python", code: "print(42)", stdin: "private",
+    run: { kind: "wrong-answer", sample: 2, line: 1, actual: "x".repeat(400) + "private", diagnostic: "private" }};
+  const problemContext = { title: "Exercise", solution: "private", hiddenTestCases: ["private"] };
+  await generateProblemHelp({ messages, workspace, problemContext }, options);
+  const data = body.contents[0].parts[0].text;
+  assert.match(data, /Active editor language: python/);
+  assert.match(data, /print\(42\)/);
+  assert.match(data, /Public sample: 2/);
+  assert.match(data, /First differing output line: 1/);
+  assert.doesNotMatch(JSON.stringify(body), /private/);
+  assert.doesNotMatch(JSON.stringify(body.systemInstruction), /print|Exercise/);
+  workspace.run = { kind: "hidden-failure", actual: "private", sample: 2 };
+  await generateProblemHelp({ messages, workspace }, options);
+  assert.doesNotMatch(JSON.stringify(body), /private|Public sample/);
+  assert.match(JSON.stringify(body), /hidden-failure/);
+  delete workspace.code;
+  await generateProblemHelp({ messages, workspace }, options);
+  assert.doesNotMatch(JSON.stringify(body), /hidden-failure/);
+  workspace.code = "a".repeat(8001);
+  await assert.rejects(generateProblemHelp({ messages, workspace }, options), { statusCode: 400 });
 });

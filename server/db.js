@@ -12,7 +12,9 @@ const userSchema = new mongoose.Schema(
       unique: true,
     },
     username: { type: String, trim: true, default: "" },
-    password: { type: String, required: true },
+    passwordHash: { type: String, required: true, select: false, match: /^\$argon2id\$/ },
+    // Legacy accounts only. Remove after the migration is complete.
+    password: { type: String, select: false },
     photo: { type: String, default: "" },
     dailyChallengeEmailOptIn: { type: Boolean, default: false },
     blocked: { type: Boolean, default: false },
@@ -25,6 +27,7 @@ const userSchema = new mongoose.Schema(
 const authSessionSchema = new mongoose.Schema(
   {
     tokenHash: { type: String, required: true, unique: true },
+    cookieVersion: Number,
     userId: { type: mongoose.Schema.Types.ObjectId, ref: "User", default: null },
     role: { type: String, enum: ["user", "admin"], required: true },
     adminUsername: { type: String, default: "" },
@@ -34,8 +37,31 @@ const authSessionSchema = new mongoose.Schema(
 );
 authSessionSchema.index({ expiresAt: 1 }, { expireAfterSeconds: 0 });
 
+const rateWindowSchema = new mongoose.Schema({
+  _id: String,
+  hits: [{ _id: false, at: Date, id: String }],
+  expiresAt: { type: Date, required: true },
+}, { versionKey: false });
+rateWindowSchema.index({ expiresAt: 1 }, { expireAfterSeconds: 0 });
+export const RateWindow = mongoose.models.RateWindow ||
+  mongoose.model("RateWindow", rateWindowSchema);
+
+const resetStateSchema = new mongoose.Schema({
+  _id: String,
+  requests: [Date],
+  purgeAt: { type: Date, required: true },
+  nonce: String,
+  digest: String,
+  remaining: Number,
+  validUntil: Date,
+}, { versionKey: false });
+resetStateSchema.index({ purgeAt: 1 }, { expireAfterSeconds: 0 });
+export const ResetState = mongoose.models.ResetState ||
+  mongoose.model("ResetState", resetStateSchema);
+
 const premiumPlanSchema = new mongoose.Schema(
   {
+    validityDays: { type: Number, default: null, min: 1, max: 36500 },
     code: { type: String, required: true, unique: true, uppercase: true },
     name: { type: String, required: true, trim: true },
     amount: { type: Number, required: true, min: 100 },
@@ -50,14 +76,58 @@ const premiumPlanSchema = new mongoose.Schema(
   { timestamps: true },
 );
 
+export const RoadmapProgress = mongoose.models.RoadmapProgress || mongoose.model("RoadmapProgress",
+  new mongoose.Schema({
+    _id: { type: mongoose.Schema.Types.ObjectId, ref: "User", required: true },
+    passed: [String],
+  }, { versionKey: false }));
+
+export const InterviewProgress = mongoose.models.InterviewProgress || mongoose.model("InterviewProgress",
+  new mongoose.Schema({
+    _id: { type: mongoose.Schema.Types.ObjectId, ref: "User", required: true },
+    reviewed: [String],
+  }, { versionKey: false }));
+
+// The account ID is the unique trial key. Keep expired trials to prevent a second claim.
+export const PremiumTrial = mongoose.models.PremiumTrial || mongoose.model("PremiumTrial",
+  new mongoose.Schema({
+    _id: { type: mongoose.Schema.Types.ObjectId, ref: "User", required: true },
+    startedAt: { type: Date, required: true },
+    expiresAt: { type: Date, required: true, index: true },
+  }, { versionKey: false }));
+export const TrialSettings = mongoose.models.TrialSettings || mongoose.model("TrialSettings",
+  new mongoose.Schema({
+    _id: String,
+    enabled: { type: Boolean, required: true },
+    days: { type: Number, min: 1, max: 30, required: true },
+  }, { versionKey: false }));
+
+export const PremiumCoupon = mongoose.models.PremiumCoupon || mongoose.model("PremiumCoupon",
+  new mongoose.Schema({
+    code: { type: String, unique: true, required: true },
+    kind: { type: String, enum: ["percent", "fixed"], required: true },
+    value: { type: Number, required: true },
+    plan: { type: String, enum: ["ALL", "DSA", "PRACTICE", "COMPLETE"], required: true },
+    expiresAt: { type: Date, required: true },
+    active: { type: Boolean, default: true },
+    maxOrders: { type: Number, default: null },
+    orders: { type: Number, default: 0 },
+  }, { timestamps: true }));
+
 const paymentSchema = new mongoose.Schema(
   {
+    validityDays: { type: Number, default: null, immutable: true },
+    expiresAt: { type: Date, default: null },
     userId: {
       type: mongoose.Schema.Types.ObjectId,
       ref: "User",
       required: true,
     },
     planCode: { type: String, required: true, uppercase: true },
+    coupon: {
+      type: new mongoose.Schema({ code: String, originalAmount: Number, discount: Number }, { _id: false }),
+      default: undefined, immutable: true,
+    },
     modulesToGrant: {
       type: [{ type: String, enum: ["DSA", "PRACTICE"] }],
       required: true,
@@ -82,13 +152,40 @@ const paymentSchema = new mongoose.Schema(
       required: true,
     },
     paidAt: { type: Date, default: null },
+    refundId: String,
+    refundRequest: {
+      type: new mongoose.Schema({
+        reason: { type: String, required: true, maxlength: 500 },
+        requestedAt: { type: Date, required: true },
+        declinedAt: Date,
+        reply: { type: String, maxlength: 500 },
+      }, { _id: false }),
+      default: undefined,
+    },
+    amountRefunded: { type: Number, default: 0, min: 0 },
     refundedAt: { type: Date, default: null },
     failureReason: { type: String, default: "" },
     receipt: { type: String, required: true, unique: true },
+    confirmation: {
+      type: new mongoose.Schema({
+        mode: { type: String, enum: ["live", "test"] },
+        queuedAt: Date,
+        nextAttemptAt: Date,
+        attempts: { type: Number, default: 0 },
+        acceptedAt: Date,
+        failedAt: Date,
+        resendId: String,
+      }, { _id: false }),
+      default: undefined,
+    },
   },
   { timestamps: true },
 );
 paymentSchema.index({ userId: 1, createdAt: -1 });
+paymentSchema.index({ status: 1, "refundRequest.requestedAt": 1 },
+  { partialFilterExpression: { "refundRequest.requestedAt": { $exists: true } } });
+paymentSchema.index({ "confirmation.mode": 1, "confirmation.nextAttemptAt": 1 },
+  { partialFilterExpression: { "confirmation.nextAttemptAt": { $exists: true } } });
 paymentSchema.index({ userId: 1, status: 1, modulesToGrant: 1 });
 
 const entitlementSchema = new mongoose.Schema(
@@ -211,6 +308,7 @@ const problemSchema = new mongoose.Schema(
     hiddenTestCases: { type: [testCaseSchema], default: [] },
     starterCode: { type: starterCodeSchema, default: () => ({}) },
     starterCodeTemplate: { type: String, default: "" },
+    hints: { type: [String], default: [] },
     solution: { type: String, default: "" },
     tags: { type: [String], default: [] },
     premiumModule: {
@@ -268,6 +366,10 @@ const languageSchema = new mongoose.Schema(
 
 const moduleSchema = new mongoose.Schema(
   {
+    moduleType: { type: String, enum: ["practice", "final_assessment"], default: "practice" },
+    assessment: mongoose.Schema.Types.Mixed,
+    level: { type: String, enum: ["", "Beginner", "Intermediate", "Advanced"], default: "" },
+    objective: { type: String, trim: true, maxlength: 300, default: "" },
     languageId: {
       type: mongoose.Schema.Types.ObjectId,
       ref: "Language",
@@ -281,6 +383,36 @@ const moduleSchema = new mongoose.Schema(
 );
 
 moduleSchema.index({ languageId: 1, order: 1 });
+
+// Keep the snapshot, result and award in one atomic document. No backfill for practice modules.
+const assessmentAttemptSchema = new mongoose.Schema({
+  userId: { type: mongoose.Schema.Types.ObjectId, required: true, ref: "User" },
+  moduleId: { type: mongoose.Schema.Types.ObjectId, required: true, ref: "Module" },
+  number: { type: Number, required: true },
+  student: String, path: String, slug: String, title: String,
+  startedAt: Date, expiresAt: Date, completedAt: Date,
+  active: { type: Boolean, default: true },
+  rules: mongoose.Schema.Types.Mixed,
+  items: [mongoose.Schema.Types.Mixed],
+  responses: [mongoose.Schema.Types.Mixed],
+  revision: { type: Number, default: 0 },
+  saveId: String,
+  integrity: { hidden: Number, exits: Number },
+  evaluations: { type: mongoose.Schema.Types.Mixed, default: () => ({}) },
+  submissions: { type: mongoose.Schema.Types.Mixed, default: () => ({}) },
+  result: mongoose.Schema.Types.Mixed,
+  certificateId: String, revoked: Boolean,
+}, { minimize: false, timestamps: true });
+assessmentAttemptSchema.index({ userId: 1, moduleId: 1, number: -1 }, { unique: true });
+assessmentAttemptSchema.index({ userId: 1 }, { unique: true, partialFilterExpression: { active: true } });
+assessmentAttemptSchema.index({ active: 1, expiresAt: 1 });
+assessmentAttemptSchema.index({ moduleId: 1, startedAt: -1 });
+assessmentAttemptSchema.index({ certificateId: 1 }, { unique: true, sparse: true });
+assessmentAttemptSchema.index({ userId: 1, moduleId: 1 }, {
+  unique: true, partialFilterExpression: { "result.passed": true },
+});
+export const AssessmentAttempt = mongoose.models.AssessmentAttempt ||
+  mongoose.model("AssessmentAttempt", assessmentAttemptSchema);
 
 const practiceQuestionSchema = new mongoose.Schema(
   {
@@ -321,6 +453,61 @@ practiceQuestionSchema.index(
   { unique: true, sparse: true },
 );
 
+const attemptSchema = new mongoose.Schema({
+  userId: { type: mongoose.Schema.Types.ObjectId, ref: "User", required: true, immutable: true },
+  category: { type: String, required: true },
+  contestName: String,
+  contestKey: String,
+  itemIds: [String],
+  // Only the server reads the answer snapshot. It is removed on completion.
+  keys: { type: [String], select: false },
+  choices: { type: [[String]], select: false },
+  answers: { type: [{ _id: false, choice: String, correct: Boolean }], default: [] },
+  endsAt: Date,
+  discardAt: Date,
+  completedAt: Date,
+  score: Number,
+  correctIds: [String],
+  elapsedSeconds: Number,
+}, { timestamps: true });
+attemptSchema.index({ userId: 1, completedAt: -1 });
+attemptSchema.index({ contestKey: 1, completedAt: -1 });
+attemptSchema.index({ discardAt: 1 }, { expireAfterSeconds: 0 });
+export const LearningAttempt = mongoose.models.LearningAttempt ||
+  mongoose.model("LearningAttempt", attemptSchema);
+
+const dailyChallengeSchema = new mongoose.Schema({
+  userId: { type: mongoose.Schema.Types.ObjectId, ref: "User", required: true, immutable: true },
+  date: { type: String, required: true, immutable: true },
+  problemId: { type: mongoose.Schema.Types.ObjectId, ref: "Problem", required: true },
+  topic: { type: String, default: "" },
+});
+dailyChallengeSchema.index({ userId: 1, date: -1 }, { unique: true });
+export const DailyChallenge = mongoose.models.DailyChallenge || mongoose.model("DailyChallenge", dailyChallengeSchema);
+
+const workspaceSchema = new mongoose.Schema({
+  userId: { type: mongoose.Schema.Types.ObjectId, ref: "User", required: true, immutable: true },
+  source: { type: String, enum: ["problem", "practice", "module", "compiler"], required: true },
+  target: { type: String, required: true },
+  openedAt: { type: Date, required: true },
+  language: String,
+  drafts: { type: mongoose.Schema.Types.Mixed, default: () => ({}) },
+  revision: { type: Number, default: 0 },
+}, { minimize: false });
+workspaceSchema.index({ userId: 1, source: 1, target: 1 }, { unique: true });
+workspaceSchema.index({ userId: 1, openedAt: -1 });
+export const Workspace = mongoose.models.Workspace || mongoose.model("Workspace", workspaceSchema);
+
+// One Java milestone per student. The public UUID is independent of the account ID.
+const javaCertificateSchema = new mongoose.Schema({
+  _id: { type: mongoose.Schema.Types.ObjectId, ref: "User", required: true },
+  certificateId: { type: String, required: true, unique: true, immutable: true },
+  student: { type: String, required: true, immutable: true },
+  completedAt: { type: Date, required: true, immutable: true },
+}, { versionKey: false });
+export const JavaCertificate = mongoose.models.JavaCertificate ||
+  mongoose.model("JavaCertificate", javaCertificateSchema);
+
 const submissionSchema = new mongoose.Schema(
   {
     problemId: {
@@ -328,8 +515,11 @@ const submissionSchema = new mongoose.Schema(
       ref: "Problem",
       required: true,
     },
+    contestAttemptId: { type: mongoose.Schema.Types.ObjectId, ref: "LearningAttempt" },
     problemSlug: { type: String, trim: true, default: "" },
-    userEmail: { type: String, trim: true, lowercase: true, default: "" },
+    userId: { type: mongoose.Schema.Types.ObjectId, ref: "User", required: true, immutable: true },
+    // Retained solely for offline legacy ownership migration.
+    userEmail: { type: String, select: false },
     username: { type: String, trim: true, default: "" },
     language: { type: String, required: true, trim: true },
     code: { type: String, default: "" },
@@ -338,13 +528,23 @@ const submissionSchema = new mongoose.Schema(
       enum: ["Accepted", "Failed"],
       default: "Accepted",
     },
+    verdict: { type: String, default: "" },
     passedCount: { type: Number, default: 0, min: 0 },
     totalCount: { type: Number, default: 0, min: 0 },
   },
   { timestamps: true },
 );
 
-submissionSchema.index({ problemId: 1, userEmail: 1, createdAt: -1 });
+submissionSchema.index({ contestAttemptId: 1, userId: 1 }, { sparse: true });
+submissionSchema.index({ userId: 1, problemId: 1, createdAt: -1 });
+submissionSchema.index({ userId: 1, createdAt: -1, _id: -1 });
+submissionSchema.index({ userId: 1, status: 1, createdAt: -1 });
+
+// Separate source IDs keep practice work out of contests and global solution credits.
+const practiceSubmissionSchema = submissionSchema.clone();
+practiceSubmissionSchema.path("problemId").options.ref = "PracticeQuestionData";
+export const PracticeSubmission = mongoose.models.PracticeSubmission ||
+  mongoose.model("PracticeSubmission", practiceSubmissionSchema);
 
 const dailyEmailTrackingSchema = new mongoose.Schema(
   {
@@ -389,6 +589,14 @@ const dailyEmailJobLockSchema = new mongoose.Schema(
 );
 
 export const User = mongoose.models.User || mongoose.model("User", userSchema);
+const developerSchema = new mongoose.Schema({
+  _id: { type: mongoose.Schema.Types.ObjectId, ref: "User", required: true },
+  handle: { type: String, unique: true, required: true },
+  published: { type: Boolean, default: false },
+  revision: { type: Number, required: true },
+  fields: { type: mongoose.Schema.Types.Mixed, required: true },
+}, { versionKey: false });
+export const Developer = mongoose.models.Developer || mongoose.model("Developer", developerSchema);
 export const AuthSession =
   mongoose.models.AuthSession || mongoose.model("AuthSession", authSessionSchema);
 export const PremiumPlan =
@@ -452,8 +660,15 @@ export const connectDb = async () => {
         // Ensure both MongoDB collections exist before first user/admin actions.
         await Promise.all([
           User.createCollection().catch(() => undefined),
+          Developer.createCollection().catch(() => undefined),
+          DailyChallenge.createCollection().catch(() => undefined),
+          Workspace.createCollection().catch(() => undefined),
           AuthSession.createCollection().catch(() => undefined),
           PremiumPlan.createCollection().catch(() => undefined),
+          PremiumTrial.createCollection().catch(() => undefined),
+          InterviewProgress.createCollection().catch(() => undefined),
+          RoadmapProgress.createCollection().catch(() => undefined),
+          TrialSettings.createCollection().catch(() => undefined),
           Payment.createCollection().catch(() => undefined),
           Entitlement.createCollection().catch(() => undefined),
           WebhookEvent.createCollection().catch(() => undefined),
@@ -465,13 +680,23 @@ export const connectDb = async () => {
           ContestSettings.createCollection().catch(() => undefined),
           Language.createCollection().catch(() => undefined),
           Module.createCollection().catch(() => undefined),
+          PracticeSubmission.createCollection().catch(() => undefined),
           PracticeQuestion.createCollection().catch(() => undefined),
           PracticeQuestionData.createCollection().catch(() => undefined),
         ]);
         await DailyEmailTracking.createIndexes();
         await Promise.all([
+          AssessmentAttempt.createIndexes(),
+          Developer.createIndexes(),
+          JavaCertificate.createIndexes(),
+          DailyChallenge.createIndexes(),
+          PracticeSubmission.createIndexes(),
+          Workspace.createIndexes(),
           AuthSession.createIndexes(),
+          ResetState.createIndexes(),
+          RateWindow.createIndexes(),
           PremiumPlan.createIndexes(),
+          PremiumTrial.createIndexes(),
           Payment.createIndexes(),
           Entitlement.createIndexes(),
           WebhookEvent.createIndexes(),

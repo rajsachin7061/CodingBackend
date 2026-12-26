@@ -57,6 +57,6 @@ const migrateProblemLanguage = async () => {
 migrateProblemLanguage()
   .then(() => process.exit(0))
   .catch((error) => {
-    console.error("Problem language migration failed:", error);
+    console.error("Problem language migration failed.");
     process.exit(1);
   });

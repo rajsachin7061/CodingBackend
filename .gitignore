@@ -1,3 +1,10 @@
 .env
 .env.*
 !.env.example
+/node_modules/
+/private-reports/
+*.log
+*.pem
+*.key
+*.p12
+*.pfx

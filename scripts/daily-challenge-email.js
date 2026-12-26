@@ -52,7 +52,7 @@ const run = async () => {
 if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
   run()
     .catch((error) => {
-      console.error("Daily challenge email command failed:", error.message);
+      console.error("Daily challenge email command failed. Check mail and database settings.");
       process.exitCode = 1;
     })
     .finally(async () => {

@@ -1,0 +1,28 @@
+{$RUNNER_HOST} {
+    @list {
+        method GET
+        path /api/v2/runtimes
+        header Authorization "Bearer {$PISTON_API_TOKEN}"
+    }
+    @execute {
+        method POST
+        path /api/v2/execute
+        header Authorization "Bearer {$PISTON_API_TOKEN}"
+    }
+    handle @list {
+        reverse_proxy piston:2000 {
+            header_up -Authorization
+        }
+    }
+    handle @execute {
+        request_body {
+            max_size 256KB
+        }
+        reverse_proxy piston:2000 {
+            header_up -Authorization
+        }
+    }
+    handle {
+        respond 403
+    }
+}

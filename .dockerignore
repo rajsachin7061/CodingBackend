@@ -5,3 +5,15 @@ npm-debug.log
 server.out.log
 server.err.log
 .compile-run2
+private-reports
+*.log
+*.pem
+*.key
+*.p12
+*.pfx
+.git
+**/.env
+**/.env.*
+**/*.log
+**/*.pem
+**/*.key
