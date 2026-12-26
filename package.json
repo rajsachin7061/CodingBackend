@@ -8,13 +8,17 @@
     "dev": "nodemon server.js",
     "start": "node server.js",
     "daily-email": "node scripts/daily-challenge-email.js",
-    "test": "node --test test/dailyChallengeEmail.test.js test/aiHelp.test.js",
+    "test": "node --test test/assessments.test.js test/dailyChallengeEmail.test.js test/dailyChallenge.test.js test/recommendations.test.js test/aiHelp.test.js test/passwords.test.js test/compiler.test.js test/ownership.test.js test/learning.test.js test/passwordReset.test.js test/rateLimit.test.js test/sessionCookies.test.js test/premium.test.js test/environment.test.js test/securityHeaders.test.js test/requestInput.test.js",
+    "report:submissions": "node scripts/report-submissions.js",
+    "compiler:check": "node scripts/check-compiler.js",
+    "migrate:passwords": "node scripts/migrate-passwords.js",
     "migrate:problem-language": "node scripts/migrate-problem-programming-language.js"
   },
   "dependencies": {
-    "compile-run": "^2.3.4",
+    "argon2": "^0.45.3",
     "dotenv": "^17.4.2",
     "mongoose": "^8.24.0",
+    "pdf-lib": "^1.17.1",
     "resend": "^6.12.4"
   },
   "devDependencies": {

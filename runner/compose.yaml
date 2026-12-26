@@ -1,0 +1,41 @@
+# Run on a dedicated Linux VM only. Never mount the application or Docker socket.
+services:
+  piston:
+    image: ghcr.io/engineer-man/piston
+    privileged: true
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:2000:2000"
+    volumes:
+      - packages:/piston/packages
+    tmpfs:
+      - /tmp:exec,size=512m
+    environment:
+      PISTON_DISABLE_NETWORKING: "true"
+      PISTON_MAX_CONCURRENT_JOBS: "4"
+      PISTON_MAX_PROCESS_COUNT: "64"
+      PISTON_MAX_OPEN_FILES: "128"
+      PISTON_MAX_FILE_SIZE: "10000000"
+      PISTON_OUTPUT_MAX_SIZE: "16384"
+      PISTON_COMPILE_TIMEOUT: "10000"
+      PISTON_RUN_TIMEOUT: "3000"
+      PISTON_COMPILE_CPU_TIME: "10000"
+      PISTON_RUN_CPU_TIME: "3000"
+      PISTON_COMPILE_MEMORY_LIMIT: "536870912"
+      PISTON_RUN_MEMORY_LIMIT: "268435456"
+  gateway:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    depends_on: [piston]
+    ports:
+      - "443:443"
+      - "80:80"
+    environment:
+      RUNNER_HOST: ${RUNNER_HOST:?Set the runner DNS name}
+      PISTON_API_TOKEN: ${PISTON_API_TOKEN:?Set the shared token}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - certificates:/data
+volumes:
+  packages:
+  certificates:

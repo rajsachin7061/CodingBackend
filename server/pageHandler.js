@@ -1,4 +1,5 @@
 /* eslint-env node */
+import { setSecurityHeaders } from "./securityHeaders.js";
 import fs from "node:fs";
 import path from "node:path";
 
@@ -10,10 +11,19 @@ export const pageUrls = [
   "/quiz",
   "/profile",
   "/profile/edit",
+  "/profile/public",
   "/profile/certificate",
   "/profile/resume",
   "/logout",
   "/admin",
+  "/admin/premium",
+  "/premium",
+  "/premium/dashboard",
+  "/premium/library",
+  "/premium/interview",
+  "/premium/roadmaps",
+  "/practice",
+  "/dsa-problem-sheet",
 ];
 
 const quizCategoryUrlPattern = /^\/quiz\/(java|c-plus-plus|html|css|javascript)$/;
@@ -21,6 +31,15 @@ const practicePathUrlPattern = /^\/practice\/[^/]+(?:\/modules\/[^/]+)?\/?$/;
 const problemDetailUrlPattern = /^\/(?:problem|practice-question)\/[^/]+\/?$/;
 
 const contentTypes = {
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".webp": "image/webp",
+  ".woff2": "font/woff2",
+  ".ico": "image/x-icon",
+  ".txt": "text/plain",
+  ".xml": "application/xml",
+  ".mjs": "text/javascript",
   ".css": "text/css",
   ".html": "text/html",
   ".js": "text/javascript",
@@ -29,7 +48,7 @@ const contentTypes = {
 };
 
 const sendFile = (response, filePath) => {
-  const extension = path.extname(filePath);
+  const extension = path.extname(filePath).toLowerCase();
   const contentType = contentTypes[extension] || "application/octet-stream";
 
   fs.createReadStream(filePath)
@@ -44,6 +63,7 @@ const sendFile = (response, filePath) => {
 };
 
 export const handlePageRequest = (request, response, distPath) => {
+  setSecurityHeaders(response);
   const url = new URL(request.url, "http://localhost");
   const safePath = path.normalize(decodeURIComponent(url.pathname)).replace(/^[/\\]+/, "");
   const assetPath = path.join(distPath, safePath);
@@ -63,7 +83,9 @@ export const handlePageRequest = (request, response, distPath) => {
   if (
     (
       pageUrls.includes(url.pathname) ||
+      /^\/u\/[a-z0-9_-]+\/?$/i.test(url.pathname) ||
       quizCategoryUrlPattern.test(url.pathname) ||
+      /^\/(?:assessment|certificate)\/[a-f0-9-]+$/.test(url.pathname) ||
       practicePathUrlPattern.test(url.pathname) ||
       problemDetailUrlPattern.test(url.pathname)
     ) &&

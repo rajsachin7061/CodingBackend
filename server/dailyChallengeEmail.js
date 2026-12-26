@@ -1,4 +1,6 @@
 /* eslint-env node */
+import { dailyChallenge } from "./dailyChallenge.js";
+import { dayKey } from "./learningDate.js";
 import crypto from "node:crypto";
 import mongoose from "mongoose";
 import { Resend } from "resend";
@@ -11,12 +13,6 @@ import {
 export const DAILY_EMAIL_TYPE = "daily_challenge";
 export const DAILY_EMAIL_TIME_ZONE = "Asia/Kolkata";
 const LOCK_LEASE_MS = 30 * 60 * 1000;
-const IST_DATE_FORMATTER = new Intl.DateTimeFormat("en-CA", {
-  timeZone: DAILY_EMAIL_TIME_ZONE,
-  year: "numeric",
-  month: "2-digit",
-  day: "2-digit",
-});
 const resendClients = new Map();
 
 export const isValidEmail = (email) =>
@@ -25,7 +21,7 @@ export const isValidEmail = (email) =>
   /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim());
 
 export const getScheduledDate = (date = new Date()) =>
-  IST_DATE_FORMATTER.format(date);
+  dayKey(date);
 
 export const getNextDailyRunAt = (now = new Date()) => {
   const scheduledDate = getScheduledDate(now);
@@ -77,7 +73,13 @@ const getRequiredConfig = () => {
     throw new Error("DAILY_EMAIL_PUBLIC_URL must use HTTP or HTTPS.");
   }
 
+  const appUrl = process.env.DAILY_CHALLENGE_APP_URL?.trim() || parsedPublicUrl.origin;
+  const app = URL.parse(appUrl);
+  if (!app || !["http:", "https:"].includes(app.protocol) || app.origin !== appUrl) {
+    throw new Error("DAILY_CHALLENGE_APP_URL must be an HTTP(S) origin.");
+  }
   return {
+    appUrl,
     apiKey: process.env.RESEND_API_KEY.trim(),
     templateId: process.env.RESEND_TEMPLATE_ID.trim(),
     from: process.env.EMAIL_FROM.trim(),
@@ -134,6 +136,7 @@ const getTemplateAndVariables = async (resend, templateId) => {
     "email",
     "unsubscribeUrl",
     "scheduledDate",
+    "challengeTitle", "challengeUrl", "challengeDifficulty", "challengeTopic",
   ]);
 
   for (const [key, source] of Object.entries(configuredMap)) {
@@ -155,7 +158,11 @@ const getTemplateAndVariables = async (resend, templateId) => {
       continue;
     }
 
-    if (/^(name|username|user_name|first_name)$/i.test(key)) {
+    const challengeKey = ["challengeTitle", "challengeUrl", "challengeDifficulty", "challengeTopic"]
+      .find(source => source.toLowerCase() === key.replaceAll("_", "").toLowerCase());
+    if (challengeKey) {
+      variableMap.set(key, challengeKey);
+    } else if (/^(name|username|user_name|first_name)$/i.test(key)) {
       variableMap.set(key, "name");
     } else if (/unsubscribe/i.test(key)) {
       variableMap.set(key, "unsubscribeUrl");
@@ -187,8 +194,14 @@ export const buildTemplateVariables = ({
   user,
   unsubscribeUrl,
   scheduledDate,
+  challenge,
+  appUrl,
 }) => {
   const values = {
+    challengeTitle: challenge?.title || "Daily challenge",
+    challengeDifficulty: challenge?.difficulty || "",
+    challengeTopic: challenge?.topic || "General",
+    challengeUrl: challenge ? appUrl + "/problem/" + challenge.id : appUrl + "/quiz",
     name: typeof user.name === "string" ? user.name : "",
     email: typeof user.email === "string" ? user.email : "",
     unsubscribeUrl,
@@ -243,6 +256,7 @@ export const processDailyChallengeUsers = async ({
   dryRun = false,
   reserve,
   recordSkipped,
+  getChallenge,
   send,
   update,
   logger = console,
@@ -267,9 +281,7 @@ export const processDailyChallengeUsers = async ({
           await recordSkipped(user, scheduledDate);
         } catch (error) {
           counts.failed += 1;
-          logger.error("Invalid recipient could not be recorded as skipped.", {
-            error: error.message,
-          });
+          logger.error("Invalid recipient could not be recorded as skipped.");
         }
       }
       continue;
@@ -280,14 +292,27 @@ export const processDailyChallengeUsers = async ({
       continue;
     }
 
+    let challenge;
+    if (getChallenge) {
+      try {
+        challenge = await getChallenge(user._id, scheduledDate);
+      } catch {
+        counts.failed += 1;
+        logger.error("Daily challenge lookup failed.");
+        continue;
+      }
+      if (!challenge || challenge.completed) {
+        counts.skipped += 1;
+        continue;
+      }
+    }
+
     let tracking;
     try {
       tracking = await reserve(user, scheduledDate);
     } catch (error) {
       counts.failed += 1;
-      logger.error("Daily challenge email tracking reservation failed.", {
-        error: error.message,
-      });
+      logger.error("Daily challenge email tracking reservation failed.");
       continue;
     }
 
@@ -298,7 +323,7 @@ export const processDailyChallengeUsers = async ({
 
     counts.attempted += 1;
     try {
-      const result = await send(user, scheduledDate);
+      const result = await send(user, scheduledDate, challenge);
       try {
         await update(tracking, {
           status: "accepted",
@@ -309,27 +334,21 @@ export const processDailyChallengeUsers = async ({
         counts.succeeded += 1;
       } catch (error) {
         counts.failed += 1;
-        logger.error("Resend accepted an email but tracking could not be updated.", {
-          error: error.message,
-        });
+        logger.error("Resend accepted an email but tracking could not be updated.");
       }
     } catch (error) {
       const status = error.deliveryCertain ? "failed" : "uncertain";
       try {
         await update(tracking, {
           status,
-          errorDetails: String(error.message || "Unknown Resend error").slice(0, 2000),
+          errorDetails: error.deliveryCertain ? "Email provider rejected delivery." : "Delivery could not be confirmed.",
           completedAt: new Date(),
         });
       } catch (trackingError) {
-        logger.error("Daily challenge email failure could not be tracked.", {
-          error: trackingError.message,
-        });
+        logger.error("Daily challenge email failure could not be tracked.");
       }
       counts.failed += 1;
-      logger.error(`Daily challenge email ${status}.`, {
-        error: error.message,
-      });
+      logger.error(`Daily challenge email ${status}.`);
       if (error.stopBatch === true) {
         break;
       }
@@ -371,6 +390,7 @@ export const sendTemplateEmail = async ({
   variableMap,
   user,
   scheduledDate,
+  challenge,
   idempotencyKey,
 }) => {
   const unsubscribeUrl = createUnsubscribeUrl(user._id, config);
@@ -385,6 +405,8 @@ export const sendTemplateEmail = async ({
           user,
           unsubscribeUrl,
           scheduledDate,
+          challenge,
+          appUrl: config.appUrl || config.publicUrl,
         }),
       },
       tags: [
@@ -574,10 +596,11 @@ export const runDailyChallengeJob = async ({
     scheduledDate,
     dryRun,
     logger,
+    getChallenge: dailyChallenge,
     reserve: reserveTracking,
     recordSkipped: (user, date) =>
       reserveTracking(user, date, "skipped", "Invalid email address."),
-    send: async (user, date) => {
+    send: async (user, date, challenge) => {
       if (lock && !(await renewDailyLock(lock))) {
         const error = new Error("Daily email job lock was lost; stopping this worker.");
         error.stopBatch = true;
@@ -590,6 +613,7 @@ export const runDailyChallengeJob = async ({
         variableMap,
         user,
         scheduledDate: date,
+        challenge,
         idempotencyKey: `codesniper-${DAILY_EMAIL_TYPE}-${date}-${user._id}`,
       });
     },
@@ -670,7 +694,7 @@ export const startDailyChallengeScheduler = ({
       try {
         await runDailyChallengeJob({ dryRun, logger });
       } catch (error) {
-        logger.error("Daily challenge email job failed.", { error: error.message });
+        logger.error("Daily challenge email job failed.");
       } finally {
         scheduleRunAt(getNextDailyRunAt());
       }

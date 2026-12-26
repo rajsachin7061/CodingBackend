@@ -18,6 +18,7 @@ Set these values in the backend deployment environment (and in
 | `RESEND_API_KEY` | Resend API key, backend only. |
 | `RESEND_TEMPLATE_ID` | ID of the existing **published** daily challenge template. |
 | `EMAIL_FROM` | Verified Resend sender, e.g. `CodeSnipers <noreply@codesnipers.in>`. |
+| `DAILY_CHALLENGE_APP_URL` | Optional frontend origin for problem links. Defaults to the origin of `DAILY_EMAIL_PUBLIC_URL`. |
 | `DAILY_EMAIL_PUBLIC_URL` | Public backend origin used to build signed unsubscribe links. |
 | `EMAIL_UNSUBSCRIBE_SECRET` | Stable random secret of at least 32 characters. Keep it private and do not rotate casually; old unsubscribe links rely on it. |
 | `DAILY_EMAIL_ENABLED` | Set to `true` to start the production scheduler; otherwise it is disabled. |
@@ -28,6 +29,27 @@ Set these values in the backend deployment environment (and in
 backend continues to accept the legacy `RESEND_FROM` setting as a fallback so
 existing deployments are not broken.
 
+### Personalization and completion
+
+The dashboard and scheduled job share one assignment per student and India calendar day. The first to run selects a published, accessible problem with hidden tests. Previously solved problems are excluded. The selection favors the most recent solved topic and rotates away from the last seven assignments.
+
+Students start with Easy as the target. Five distinct solves move the target to Medium. Five distinct Medium or Hard solves in the accessible catalogue move it to Hard. Another difficulty may be selected for variety or when the preferred pool runs low.
+
+An accepted submission linked to the student and problem during that India calendar day completes the challenge. The scheduler skips completed challenges, empty pools and inaccessible assignments. Dry runs count eligible email recipients without assigning problems or checking completion.
+
+### Personalized email content
+
+To show the assigned problem, declare and use these string variables in the published template. Templates without them retain their existing content.
+
+| Template key | Custom mapping source | Content |
+| --- | --- | --- |
+| `challenge_title` | `challengeTitle` | Assigned problem title |
+| `challenge_url` | `challengeUrl` | Link to the problem on the frontend |
+| `challenge_difficulty` | `challengeDifficulty` | Easy, Medium or Hard |
+| `challenge_topic` | `challengeTopic` | Selected topic or General |
+
+A one-off test email uses a generic title and dashboard link without assigning a problem.
+
 ### Template variables and unsubscribe
 
 At job start, the backend reads the variable keys and fallback values from the
@@ -37,7 +59,7 @@ with no fallback causes a clear configuration error before messages are sent.
 
 For custom variable names, optionally set `RESEND_TEMPLATE_VARIABLE_MAP` to a
 JSON object whose keys are **exact variable keys from the Resend template** and
-whose values are one of `name`, `email`, `unsubscribeUrl`, or `scheduledDate`.
+whose values are the sources listed above or one of `name`, `email`, `unsubscribeUrl`, or `scheduledDate`.
 For example:
 
 ```text
