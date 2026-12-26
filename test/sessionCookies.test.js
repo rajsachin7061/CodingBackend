@@ -60,6 +60,16 @@ async function fixture(t) {
   return { call, sessions };
 }
 
+test("a signed-out same-origin session check returns an anonymous session", async t => {
+  const { call } = await fixture(t);
+  const response = await call("/api/auth/session", "GET", null, {
+    origin: null, "Content-Type": null,
+  });
+  assert.equal(response.status, 200);
+  assert.deepEqual(await response.json(), { user: null, admin: false });
+  assert.equal(response.headers.has("set-cookie"), false);
+});
+
 test("registration, sign-in, rotation and logout use only a secure server session cookie", async t => {
   const { call, sessions } = await fixture(t);
   const registration = await call("/api/users", "POST", student);
