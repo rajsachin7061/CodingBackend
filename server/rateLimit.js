@@ -28,6 +28,27 @@ export class RateStoreUnavailable extends Error {
 // One atomic reservation per bucket. A full bucket fails the filter and the
 // unique _id rejects the upsert, including when several instances race.
 const bucketId = (scope, subject) => createHash("sha256").update(JSON.stringify([scope, subject])).digest("hex");
+
+// Reserve before each provider POST, including every hidden case. A lost response
+// may still have been billed, so reservations are never refunded automatically.
+export async function reserveManagedExecution() {
+  const perMinute = Number(process.env.ONLINECOMPILER_PER_MINUTE || 60);
+  const perMonth = Number(process.env.ONLINECOMPILER_PER_MONTH || 100000);
+  if (!Number.isSafeInteger(perMinute) || perMinute < 1 || perMinute > 10000 ||
+      !Number.isSafeInteger(perMonth) || perMonth < 1) throw new RateStoreUnavailable();
+  const now = new Date();
+  const expiresAt = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1));
+  await reserve("onlinecompiler-minute", "shared", perMinute);
+  try {
+    await RateWindow.collection.updateOne({
+      _id: bucketId("onlinecompiler-month", expiresAt.toISOString()), count: { $lt: perMonth },
+    }, { $inc: { count: 1 }, $set: { expiresAt } }, { upsert: true });
+  } catch (error) {
+    if (error.code === 11000) throw new RateLimitError(expiresAt - now);
+    throw new RateStoreUnavailable();
+  }
+}
+
 export async function reserve(scope, subject, count, duration = minute, refundable = false) {
   const _id = bucketId(scope, subject);
   const now = Date.now();

@@ -34,9 +34,9 @@ Confirm Python, Java and C++ are listed. Check that unauthenticated requests to 
 Set these only on the backend, including Render if deployed there.
 
 - COMPILER_PROVIDER=piston
-- PISTON_API_URL=https://runner.example.org/api/v2
+- PISTON_API_URL=https://runner.example.org/api/v2 (a bare HTTPS origin also defaults to /api/v2)
 - PISTON_API_TOKEN must match the VM gateway token (64 hexadecimal characters).
 
-Restart the backend and run `npm run compiler:check` from CodingBackend with the same settings. This executes a harmless program in each of the three languages. Test a sample problem through Run, Verify and Submit. Stop the runner and confirm the application reports unavailable without awarding credit. Remove the URL or token and restart the API to disable execution.
+Restart the backend and run `npm run compiler:check` from CodingBackend with the same settings. Each language must read and echo a line of standard input. Test a sample problem through Run, Verify and Submit. Stop the runner and confirm the application reports unavailable without awarding credit. To disable execution, remove both the URL and token and restart the API. Production startup requires the two settings together.
 
 The gateway accepts only authenticated runtime lookup and execution. The client allows four simultaneous jobs per API process and the VM allows four total. Each job gets 10 seconds and 512 MiB to compile, then 3 seconds and 256 MiB to run. Each output stream is limited to 16 KiB. Test normal workloads, especially JVM startup, before adjusting both client and server limits together. These checks cannot establish sandbox isolation on their own.
