@@ -72,6 +72,37 @@ test("private endpoints reject missing, expired and administrator sessions", asy
   }
 });
 
+test("managed Run, Verify and Submit reserve each execution and never grade provider errors", async t => {
+  setup(t);
+  Object.assign(process.env, { COMPILER_PROVIDER: "onlinecompiler", ONLINECOMPILER_API_KEY: "mock-managed.key" });
+  const create = t.mock.method(Submission, "create", async row => ({ ...row, _id: "sample" }));
+  const body = { language: "python", code: "print(42)" };
+  const submit = "/api/problems/sample/submit-solution";
+  const verify = "/api/problems/sample/verify-solution";
+  let failure;
+  const inputs = [];
+  t.mock.method(globalThis, "fetch", async (url, options) => {
+    if (url.endsWith("/runtimes")) return Response.json([{ language: "python", version: "3.14" }]);
+    inputs.push(JSON.parse(options.body));
+    if (failure) return new Response("sensitive", { status: failure, headers: { "Retry-After": "7" } });
+    return Response.json({ run: { code: 0, stdout: "42", stderr: "" } });
+  });
+  assert.equal((await request("POST", "/api/compile", { ...body, stdin: "custom" })).data.stdout, "42");
+  assert.equal((await request("POST", verify, body)).data.allPassed, true);
+  for (failure of [401, 429, 503]) {
+    const result = await request("POST", submit, body);
+    assert.equal(result.status, failure === 429 ? 429 : 503);
+    if (failure === 429) assert.equal(result.data.retryAfterSeconds, 7);
+    assert.doesNotMatch(JSON.stringify(result.data), /mock-managed|sensitive/);
+  }
+  assert.equal(create.mock.callCount(), 0);
+  failure = null;
+  assert.equal((await request("POST", submit, body)).status, 201);
+  assert.equal(create.mock.callCount(), 1);
+  assert.deepEqual(inputs.map(row => row.stdin), ["custom", "1", "1", "1", "1", "1"]);
+  assert.ok(inputs.every(row => !("output" in row) && !("userId" in row)));
+});
+
 test("accepted submissions are assigned to the authenticated student only", async t => {
   setup(t);
   Object.assign(process.env, { COMPILER_PROVIDER: "piston",

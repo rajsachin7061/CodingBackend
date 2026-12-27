@@ -10,6 +10,10 @@ function secureUrl(value, originOnly = false) {
     (!originOnly || value === url.origin);
 }
 
+export const managedCompilerUrl = "https://api.onlinecompiler.io/api/v2/piston";
+export const compilerProvider = env => (env.COMPILER_PROVIDER ??
+  (env.PISTON_API_URL || env.PISTON_API_TOKEN ? "piston" : "onlinecompiler")).trim().toLowerCase();
+
 export function validateEnvironment(env = process.env) {
   const errors = new Set();
   const read = key => env[key]?.trim() || "";
@@ -54,9 +58,21 @@ export function validateEnvironment(env = process.env) {
     }
     group(["RAZORPAY_KEY_ID", "RAZORPAY_KEY_SECRET", "RAZORPAY_WEBHOOK_SECRET"]);
     if (read("RAZORPAY_KEY_ID")) check("RAZORPAY_KEY_ID", /^rzp_live_[A-Za-z0-9]+$/.test(read("RAZORPAY_KEY_ID")));
-    group(["PISTON_API_URL", "PISTON_API_TOKEN"]);
-    if (read("PISTON_API_TOKEN")) check("PISTON_API_TOKEN", /^[a-f0-9]{64}$/i.test(read("PISTON_API_TOKEN")));
-    for (const key of ["PISTON_API_URL", "GEMINI_API_URL", "DAILY_EMAIL_PUBLIC_URL"]) {
+    const provider = compilerProvider(env);
+    check("COMPILER_PROVIDER", ["onlinecompiler", "piston"].includes(provider));
+    integer("COMPILER_MAX_CONCURRENT", 1, 1000);
+    if (provider === "onlinecompiler") {
+      integer("ONLINECOMPILER_PER_MINUTE", 1, 10000);
+      integer("ONLINECOMPILER_PER_MONTH", 1, 1000000000);
+      if (read("ONLINECOMPILER_API_URL")) check("ONLINECOMPILER_API_URL",
+        read("ONLINECOMPILER_API_URL").replace(/\/+$/, "") === managedCompilerUrl);
+      if (read("ONLINECOMPILER_API_KEY")) check("ONLINECOMPILER_API_KEY", /^[!-~]+$/.test(read("ONLINECOMPILER_API_KEY")));
+    } else {
+      group(["PISTON_API_URL", "PISTON_API_TOKEN"]);
+      if (read("PISTON_API_URL")) check("PISTON_API_URL", secureUrl(read("PISTON_API_URL")));
+      if (read("PISTON_API_TOKEN")) check("PISTON_API_TOKEN", /^[a-f0-9]{64}$/i.test(read("PISTON_API_TOKEN")));
+    }
+    for (const key of ["GEMINI_API_URL", "DAILY_EMAIL_PUBLIC_URL"]) {
       if (read(key)) check(key, secureUrl(read(key)));
     }
     if (read("DAILY_CHALLENGE_APP_URL")) check("DAILY_CHALLENGE_APP_URL", secureUrl(read("DAILY_CHALLENGE_APP_URL"), true));
@@ -72,12 +88,17 @@ export function validateEnvironment(env = process.env) {
     for (const key of ["RESET_OTP_SECRET", "EMAIL_UNSUBSCRIBE_SECRET", "RESEND_API_KEY",
       "RESEND_WEBHOOK_SECRET", "RAZORPAY_KEY_SECRET", "RAZORPAY_WEBHOOK_SECRET",
       "ADMIN_PASSWORD", "PREMIUM_ADMIN_PASSWORD", "PISTON_API_TOKEN",
-      "GEMINI_API_KEY", "GOOGLE_API_KEY", "AI_API_KEY"]) {
+      "ONLINECOMPILER_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY", "AI_API_KEY"]) {
       const value = read(key);
       if (!value) continue;
       check(key, !seen.has(value) && !/^(?:replace[-_ ]|your[-_ ]|change[-_ ]?me|<)/i.test(value));
       seen.add(value);
     }
   }
-  if (errors.size) throw new Error("Invalid environment settings — " + [...errors].join(", "));
+  if (errors.size) {
+    const hint = errors.has("ADMIN_PASSWORD") || errors.has("PREMIUM_ADMIN_PASSWORD")
+      ? " Set a unique admin password of at least 16 characters, different from the username and other secrets. On Render, update the service environment and redeploy."
+      : "";
+    throw new Error("Invalid environment settings — " + [...errors].join(", ") + hint);
+  }
 }

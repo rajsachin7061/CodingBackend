@@ -14,7 +14,8 @@ import { setSecurityHeaders } from "./securityHeaders.js";
 /* eslint-env node */
 import mongoose from "mongoose";
 import { allowBrowserRequest } from "./sessionCookies.js";
-import { limitApiRequest, mentorAccess, reserveLogin, RateLimitError, RateStoreUnavailable } from "./rateLimit.js";
+import { limitApiRequest, mentorAccess, reserveLogin, reserveManagedExecution, RateLimitError, RateStoreUnavailable } from "./rateLimit.js";
+import { requestPeer } from "./requestPeer.js";
 import { startAttempt, recordAnswer, finishAttempt, checkContestSubmission,
   verifiedStats, leaderboard } from "./learning.js";
 import { handlePasswordReset } from "./passwordReset.js";
@@ -141,6 +142,13 @@ const sendResetOtpEmail = async (email, otp) =>
     title: "Use this OTP to reset your password.",
   });
 
+function executeForRequest(request, input) {
+  return runCompiledCode(input, {
+    scope: [requestPeer(request), request.headers.cookie, request.url],
+    reserve: reserveManagedExecution,
+  });
+}
+
 const handleCompile = async (request, response, pathname) => {
   if (pathname !== "/api/compile") {
     return false;
@@ -177,22 +185,11 @@ const handleCompile = async (request, response, pathname) => {
   }
 
   try {
-    const result = await runCompiledCode({ language, code, stdin });
+    const result = await executeForRequest(request, { language, code, stdin });
     sendJson(response, 200, result);
   } catch (error) {
-    const payload = {
-      message: error.message || "Compiler service could not run this code.",
-    };
-
-    if (error.code) {
-      payload.code = error.code;
-    }
-
-    if (error.tool) {
-      payload.tool = error.tool;
-    }
-
-    sendJson(response, error.statusCode || 500, payload);
+    if (!error.statusCode || error.statusCode === 429) throw error;
+    sendJson(response, error.statusCode, { message: error.message });
   }
 
   return true;
@@ -560,12 +557,14 @@ const handleVerifySolution = async (request, response, pathname) => {
 
       let passed;
       try {
-        passed = await passesTest(language, code, hiddenTestCases[index]);
+        if (response.destroyed) return true;
+        passed = await passesTest(request, language, code, hiddenTestCases[index]);
       } catch (error) {
         writeProgress({
           type: "complete", allPassed: false, passedCount,
           totalCount: hiddenTestCases.length,
-          error: error.statusCode ? error.message : "Verification unavailable.",
+          error: error.statusCode || error instanceof RateLimitError ? error.message : "Verification unavailable.",
+          retryAfterSeconds: error.retryAfterSeconds,
         });
         response.end();
         return true;
@@ -604,7 +603,8 @@ const handleVerifySolution = async (request, response, pathname) => {
   let failed = false;
 
   for (const testCase of hiddenTestCases) {
-    if (!(await passesTest(language, code, testCase))) {
+    if (response.destroyed) return true;
+    if (!(await passesTest(request, language, code, testCase))) {
       failed = true;
       break;
     }
@@ -668,8 +668,8 @@ const normalizeVerificationOutput = (value) =>
     .replace(/\r\n/g, "\n")
     .trim();
 
-async function judgeTest(language, code, testCase) {
-  const result = await runCompiledCode({ language, code, stdin: String(testCase.input ?? "") });
+async function judgeTest(request, language, code, testCase) {
+  const result = await executeForRequest(request, { language, code, stdin: String(testCase.input ?? "") });
   if (result.errorType || result.code !== 0 || result.signal) {
     return { "compile-time": "Compilation error", "run-time": "Runtime error",
       timeout: "Time limit exceeded", "output-limit": "Output limit exceeded" }[result.errorType] || "Execution error";
@@ -678,8 +678,8 @@ async function judgeTest(language, code, testCase) {
     ? "Accepted" : "Wrong answer";
 }
 
-async function passesTest(language, code, testCase) {
-  return (await judgeTest(language, code, testCase)) === "Accepted";
+async function passesTest(request, language, code, testCase) {
+  return (await judgeTest(request, language, code, testCase)) === "Accepted";
 }
 
 const normalizeSubmission = (doc) => ({
@@ -808,7 +808,8 @@ const handleSubmitSolution = async (request, response, pathname) => {
   let passedCount = 0;
   let verdict = "Accepted";
   for (const testCase of hiddenTestCases) {
-    verdict = await judgeTest(language, code, testCase);
+    if (response.destroyed) return true;
+    verdict = await judgeTest(request, language, code, testCase);
     if (verdict !== "Accepted") break;
     passedCount++;
   }
@@ -2976,7 +2977,7 @@ export const handleApiRequest = async (request, response) => {
     const reservation = await limitApiRequest(request, pathname);
     if (await handleDeveloper(request, response, url, { sendJson, requireStudent, profilePaths })) return true;
 
-    if (await handleAssessment(request, response, pathname, sendJson, judgeTest)) return true;
+    if (await handleAssessment(request, response, pathname, sendJson, judgeTest.bind(null, request))) return true;
 
     if (await handleCompile(request, response, pathname)) {
       return true;
@@ -3170,6 +3171,11 @@ export const handleApiRequest = async (request, response) => {
     sendJson(response, 404, { message: "API route not found." });
     return true;
   } catch (error) {
+    if (error.statusCode === 429 && error.retryAfterSeconds) {
+      response.setHeader("Retry-After", String(error.retryAfterSeconds));
+      sendJson(response, 429, { message: error.message, retryAfterSeconds: error.retryAfterSeconds });
+      return true;
+    }
     if (error instanceof RateLimitError || error instanceof RateStoreUnavailable) {
       request.resume();
       const limited = error instanceof RateLimitError;

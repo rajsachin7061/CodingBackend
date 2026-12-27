@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 import dotenv from "dotenv";
 import { isProduction, validateEnvironment } from "./server/environment.js";
 import { handleApiRequest, verifyResendConnection } from "./server/apiHandler.js";
-import { verifyCompilerSetup } from "./server/compiler.js";
+import { checkCompilerStartup } from "./server/compiler.js";
 import { connectDb } from "./server/db.js";
 import { startDailyChallengeScheduler } from "./server/dailyChallengeEmail.js";
 import { startPaymentEmails } from "./server/paymentConfirmation.js";
@@ -60,9 +60,9 @@ server.listen(port, () => {
       console.error("Resend mail configuration error.");
     });
 
-  verifyCompilerSetup()
-    .then(() => console.log("Remote compiler ready."))
-    .catch(() => {
-      console.error("Code compiler setup error.");
+  checkCompilerStartup()
+    .then(({ ready, message }) => ready ? console.log(message) : console.warn(message))
+    .catch(error => {
+      console.error("Compiler unavailable.", error.diagnostic || "Run npm run compiler:check.");
     });
 });

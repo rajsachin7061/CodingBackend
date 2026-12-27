@@ -72,6 +72,25 @@ test("isolated MongoDB assessment lifecycle, ownership, deadlines, snapshots and
       assert.equal(res.status, expect, url + " " + JSON.stringify(res.data));
       return res.data;
     }
+    await t.test("managed limits use atomic MongoDB reservations per execution", async () => {
+      const body = { language: "python", code: "print(42)" };
+      Object.assign(process.env, { COMPILER_PROVIDER: "onlinecompiler", ONLINECOMPILER_API_KEY: "mock.quota-key",
+        ONLINECOMPILER_PER_MINUTE: "2", ONLINECOMPILER_PER_MONTH: "1" });
+      try {
+        const before = fetch.mock.callCount();
+        await api("POST", "/api/compile", body);
+        const monthly = await api("POST", "/api/compile", body, "alice", 429);
+        assert.ok(monthly.retryAfterSeconds > 0);
+        const minute = await api("POST", "/api/compile", body, "alice", 429);
+        assert.ok(minute.retryAfterSeconds <= 60);
+        assert.equal(fetch.mock.callCount() - before, 2);
+      } finally {
+        process.env.COMPILER_PROVIDER = "piston";
+        delete process.env.ONLINECOMPILER_API_KEY;
+        delete process.env.ONLINECOMPILER_PER_MINUTE;
+        delete process.env.ONLINECOMPILER_PER_MONTH;
+      }
+    });
     await t.test("authenticated dashboard ranks match the published board even with tied scores", async () => {
       const settings = await ContestSettings.create({ showLeaderboardToUsers: true });
       const path = "/api/learning/dashboard";

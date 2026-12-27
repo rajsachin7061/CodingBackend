@@ -45,6 +45,23 @@ test("production and Render reject unsafe configuration without reporting values
   }
 });
 
+test("managed credentials are independent of the Piston token format and restricted to the provider", () => {
+  const settings = { ...production, COMPILER_PROVIDER: "onlinecompiler", ONLINECOMPILER_API_KEY: "mock-key.with.symbols" };
+  validateEnvironment(settings);
+  for (const [key, value] of [["COMPILER_PROVIDER", "unknown"], ["ONLINECOMPILER_API_URL", "https://other.invalid"],
+    ["ONLINECOMPILER_PER_MINUTE", "0"], ["ONLINECOMPILER_PER_MONTH", "-1"], ["COMPILER_MAX_CONCURRENT", "NaN"]]) {
+    assert.throws(() => validateEnvironment({ ...settings, [key]: value }), new RegExp(key));
+  }
+});
+
+test("Render reports the admin password minimum without revealing credentials", () => {
+  const settings = { ...production, RENDER: "true", ADMIN_USERNAME: "operator" };
+  const short = "x".repeat(15);
+  assert.throws(() => validateEnvironment({ ...settings, ADMIN_PASSWORD: short }),
+    error => error.message.includes("at least 16 characters") && !error.message.includes(short));
+  validateEnvironment({ ...settings, ADMIN_PASSWORD: "x".repeat(16) });
+});
+
 test("startup stops before listening and does not load a private dotenv file in production", () => {
   const { status, stdout, stderr } = spawnSync(process.execPath, ["server.js"], {
     cwd: new URL("../", import.meta.url), encoding: "utf8", timeout: 8000,
